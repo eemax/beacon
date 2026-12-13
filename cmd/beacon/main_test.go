@@ -107,7 +107,7 @@ func TestEventActorAndLinks(t *testing.T) {
 	t.Setenv("BEACON_DATA", dir)
 	t.Setenv("BEACON_ETC", dir)
 	logPath := filepath.Join(dir, "log.jsonl")
-	if err := cmdEvent([]string{"change", "--title", "rotated the API key", "--actor-kind", "agent", "--actor", "acmd",
+	if err := cmdEvent([]string{"change", "--title", "rotated the API key", "--actor-kind", "agent", "--actor", "ccmd",
 		"--ref", "commit=commit:abc123", "--link", "Diff=https://example.com/c?a=1", "--ref", "chat=conversation:main:42"}); err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestEventActorAndLinks(t *testing.T) {
 		{Title: "Diff", URL: "https://example.com/c?a=1"},
 		{Title: "chat", Ref: &spec.Ref{Kind: "conversation", ID: "main:42"}},
 	}
-	if e.Kind != "change" || !reflect.DeepEqual(e.Actor, &spec.Actor{Kind: "agent", Name: "acmd"}) || !reflect.DeepEqual(e.Links, want) {
+	if e.Kind != "change" || !reflect.DeepEqual(e.Actor, &spec.Actor{Kind: "agent", Name: "ccmd"}) || !reflect.DeepEqual(e.Links, want) {
 		t.Fatalf("event: %+v", e)
 	}
 	// Without the new flags an event carries neither field.
@@ -141,7 +141,7 @@ func TestEventActorAndLinks(t *testing.T) {
 		tooMany = append(tooMany, "--link", "l=https://example.com/")
 	}
 	refused := map[string][]string{
-		"go together":          {"deploy", "--title", "x", "--actor", "acmd"},
+		"go together":          {"deploy", "--title", "x", "--actor", "ccmd"},
 		"go together ":         {"deploy", "--title", "x", "--actor-kind", "agent"},
 		"actor.kind":           {"deploy", "--title", "x", "--actor-kind", "robot", "--actor", "r2"},
 		"actor.name: 101":      {"deploy", "--title", "x", "--actor-kind", "person", "--actor", strings.Repeat("n", 101)},

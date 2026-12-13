@@ -74,7 +74,7 @@ func TestComponentFiles(t *testing.T) {
 
 func TestEventActorAndLinks(t *testing.T) {
 	ok := &Event{Type: "event", ID: "e1", At: t0, Kind: "change", Title: "rotated the API key",
-		Actor: &Actor{Kind: "agent", Name: "acmd"},
+		Actor: &Actor{Kind: "agent", Name: "ccmd"},
 		Links: []EventLink{
 			{Title: "Commit", Ref: &Ref{Kind: "commit", ID: "abc123"}},
 			{Title: "Diff", URL: "https://example.com/compare/a...b"},
