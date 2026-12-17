@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -70,5 +71,26 @@ func TestExecLimitIsFailure(t *testing.T) {
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Fatalf("took %s: the job wasn't stopped at its limit", time.Since(start))
+	}
+}
+
+// S5 (review): --limit stops the whole job, not just the script that started it: a
+// grandchild holding the output pipe neither survives nor keeps beacon waiting.
+func TestExecLimitStopsTheWholeJob(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BEACON_DATA", dir)
+	t.Setenv("BEACON_ETC", dir)
+	marker := filepath.Join(dir, "still-running")
+	start := time.Now()
+	cmdExec([]string{"backup", "--limit", "300ms", "--", "sh", "-c", "sleep 3; touch " + marker})
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("took %s: beacon waited on the job's children", took)
+	}
+	if r := lastRun(t, dir); r.Outcome != spec.Failure || *r.ExitCode != 124 {
+		t.Fatalf("logged %q exit %d", r.Outcome, *r.ExitCode)
+	}
+	time.Sleep(3500 * time.Millisecond)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the job's child outlived the limit")
 	}
 }

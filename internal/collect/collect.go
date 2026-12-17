@@ -704,7 +704,7 @@ const maxGauges, maxChecks = 100, 50
 // fit puts the adapter's gauges and checks in front of beacon's own (c.Gauges, c.Checks:
 // the services', the units', the probes' and its note) within the SPEC limits. beacon's own
 // are never cut for the adapter's: the adapter gets the room they leave. A series that
-// appears twice keeps its first value (the adapter's), and at most 6 are headline numbers.
+// appears twice keeps beacon's value (then the adapter's first), and at most 6 are headline numbers.
 // Checks that must be cut go ok first, from the end, so a failing one is never dropped
 // while an ok one stays.
 func fit(c *spec.Component, adapterGauges []spec.Metric, adapterChecks []spec.Check) {
@@ -719,8 +719,8 @@ func fit(c *spec.Component, adapterGauges []spec.Metric, adapterChecks []spec.Ch
 		}
 		return out
 	}
+	own := unique(c.Gauges) // beacon's own first: an adapter's gauge of the same series (a probe's latency) never replaces a measurement
 	ag := unique(adapterGauges)
-	own := unique(c.Gauges)
 	if len(own) > maxGauges {
 		own = own[:maxGauges]
 	}

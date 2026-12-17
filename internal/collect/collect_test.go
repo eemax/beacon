@@ -263,8 +263,8 @@ func TestFit(t *testing.T) {
 	}
 	c.Gauges = append(c.Gauges, spec.Metric{Key: "a", Value: 2, Labels: spec.Labels{"n": "x"}}) // beacon's, a duplicate of the adapter's
 	fit(c, adapter, nil)
-	if err := c.Validate(); err != nil || len(c.Gauges) != 8 || c.Gauges[0].Value != 1 {
-		t.Fatalf("%v %+v", err, c.Gauges)
+	if err := c.Validate(); err != nil || len(c.Gauges) != 8 || c.Gauges[0].Value != 1 || c.Gauges[7].Value != 2 || c.Gauges[7].Labels["n"] != "x" {
+		t.Fatalf("%v %+v", err, c.Gauges) // beacon's own value of the series wins; the adapter's n=x is dropped
 	}
 }
 

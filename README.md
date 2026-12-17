@@ -97,7 +97,7 @@ until `last_good_at` + `expect_every`: after that, and with none yet, the status
 served as current (`last_good_at` is `null` when it never worked). The first good output
 clears it. A definition that turns invalid (a typo in a deploy) keeps its component the
 same way, `unknown` with `reporting: "definition invalid: …"`, until the file is fixed or
-deleted: only a deleted definition removes its component (and its `good/` and `cache/`). Runs, schedule, services and probes keep updating meanwhile. A failing or
+deleted: only a deleted definition removes its component (and its `good/` and `cache/`). Runs, schedule, services and probes keep updating meanwhile (except while the definition is invalid: then only its runs in the log). A failing or
 invalid run adapter never costs the run (it's logged as systemd saw it, and the component
 warns until the adapter works again). A timer listed in the definition that isn't
 scheduled (stopped, disabled) is a warning too, since without it nothing can be missed

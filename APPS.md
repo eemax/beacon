@@ -165,11 +165,14 @@ Write it on failure too, with what's known (counts so far, `error`). A failed ru
 - **Exit 0 even when unhealthy.** Unhealthy is data, not a crash. Reserve non-zero for
   "couldn't even look": beacon reads that as the component's **reporting broken**, not as
   the app down (below).
-- **"Couldn't look" is never `fail`.** A missing credential, a database that won't open,
-  an upstream format the adapter doesn't understand, its own exception: exit non-zero (or
-  print `status: unknown`). `fail` means the app isn't doing its job now, and it pages; a
-  broken report must not. Catching your own exception and printing `fail` turns every
-  adapter bug into a page (vps-hetzner#11).
+- **"Couldn't look" is a non-zero exit: never `fail`, never `unknown`.** A missing
+  credential, a database that won't open, an upstream format the adapter doesn't
+  understand, its own exception: exit non-zero. beacon then serves it as reporting broken,
+  which a hub raises if it lasts (lookout: a page at 2 h). `fail` means the app isn't doing
+  its job now, and it pages at once; catching your own exception and printing `fail` turns
+  every adapter bug into a page (vps-hetzner#11). A printed `unknown` is for "nothing to
+  say yet" (no data before a first run): it's shown as it is and never raised, so a
+  lookup that broke must not hide behind it.
 - Includes the last run record (`last_run`), so one command answers everything.
 
 ```json

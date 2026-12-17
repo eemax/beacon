@@ -23,6 +23,11 @@ func TestString(t *testing.T) {
 		{"https://example.com/path failed: 503", "https://example.com/path failed: 503"},
 		{"user@example.com bounced", "user@example.com bounced"},
 		{"token refused", "token refused"},
+		{"token validation failed", "token validation failed"},
+		{"Basic authentication required", "Basic authentication required"},
+		{"Error: token: invalid", "Error: token: invalid"},
+		{"password: incorrect for user app", "password: incorrect for user app"},
+		{"Authorization: Basic YWxhZGRpbjpvcGVuc2VzYW1l", "Authorization: ***"},
 	} {
 		if got := String(c.in); got != c.want {
 			t.Errorf("String(%q)\n got %q\nwant %q", c.in, got, c.want)

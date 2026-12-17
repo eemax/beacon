@@ -236,9 +236,29 @@ func cmdExec(args []string) error {
 	}
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	// At the limit the job gets SIGTERM, and SIGKILL 10 s later if it's still there.
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = 10 * time.Second
+	// signal reaches the job: with --limit the job runs in its own process group, so all of it
+	// (a script's rsync, pg_dump) is stopped at the limit, not just the script; without, the
+	// direct child as before (it stays in the terminal's group: Ctrl-C and reading a terminal
+	// work as they did).
+	toJob := func(s os.Signal) error { return cmd.Process.Signal(s) }
+	ended := make(chan struct{}) // closed once the job is waited for
+	defer close(ended)
+	if *limit > 0 {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		toJob = func(s os.Signal) error { return syscall.Kill(-cmd.Process.Pid, s.(syscall.Signal)) }
+		// At the limit the group gets SIGTERM, and SIGKILL 10 s later if any of it is still there.
+		cmd.Cancel = func() error {
+			go func() {
+				select {
+				case <-time.After(10 * time.Second):
+					syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				case <-ended:
+				}
+			}()
+			return toJob(syscall.SIGTERM)
+		}
+		cmd.WaitDelay = 12 * time.Second
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, io.MultiWriter(os.Stdout, out), io.MultiWriter(os.Stderr, out)
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
@@ -256,7 +276,7 @@ func cmdExec(args []string) error {
 			default:
 			}
 			if started {
-				cmd.Process.Signal(s) // the command decides how to stop
+				toJob(s) // the command decides how to stop
 			}
 		}
 	}()
