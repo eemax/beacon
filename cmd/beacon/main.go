@@ -263,7 +263,7 @@ func cmdExec(args []string) error {
 	if started {
 		err = cmd.Wait()
 	}
-	timedOut := ctx.Err() == context.DeadlineExceeded
+	timedOut := err != nil && ctx.Err() == context.DeadlineExceeded // a job done in time is done
 	signal.Stop(sigs)
 	close(sigs)
 	<-forwarded
