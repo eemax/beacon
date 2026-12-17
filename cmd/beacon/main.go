@@ -203,16 +203,17 @@ func cmdExec(args []string) error {
 		}
 	}
 	if sep < 1 || sep == len(args)-1 {
-		return usageError{"usage: beacon exec <component> [--trigger T] -- <command> [args]"}
+		return usageError{"usage: beacon exec <component> [--trigger T] [--limit D] -- <command> [args]"}
 	}
 	component, flags, argv := args[0], args[1:sep], args[sep+1:]
 	fs, p := newFlags("exec " + component)
 	trigger := fs.String("trigger", "manual", "timer, manual, boot, dependency or other")
 	timeout := fs.Duration("timeout", 30*time.Second, "time limit for the run adapter")
+	limit := fs.Duration("limit", 0, "time limit for the job: past it, it's stopped and logged as a failure (0: none)")
 	if err := fs.Parse(flags); err != nil {
 		return err
 	}
-	if !spec.ValidName(component) || !spec.Triggers[*trigger] {
+	if !spec.ValidName(component) || !spec.Triggers[*trigger] || *limit < 0 {
 		return usageError{"beacon exec: bad component name or trigger"}
 	}
 	cfg := collectConfig(p, *timeout)
@@ -229,32 +230,63 @@ func cmdExec(args []string) error {
 	}
 
 	out := &tail{}
-	cmd := exec.Command(argv[0], argv[1:]...)
+	ctx, cancel := context.Background(), context.CancelFunc(func() {})
+	if *limit > 0 {
+		ctx, cancel = context.WithTimeout(ctx, *limit)
+	}
+	defer cancel()
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	// At the limit the job gets SIGTERM, and SIGKILL 10 s later if it's still there.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 10 * time.Second
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, io.MultiWriter(os.Stdout, out), io.MultiWriter(os.Stderr, out)
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	stopped := make(chan bool, 1)
+	stopped := make(chan os.Signal, 1) // the first signal beacon exec got
+	// Started before the forwarder reads cmd.Process; a signal that came in meanwhile waits
+	// in sigs and is forwarded then.
+	err := cmd.Start()
+	started := err == nil
+	forwarded := make(chan struct{})
 	go func() {
+		defer close(forwarded)
 		for s := range sigs {
 			select {
-			case stopped <- true:
+			case stopped <- s:
 			default:
 			}
-			if cmd.Process != nil {
+			if started {
 				cmd.Process.Signal(s) // the command decides how to stop
 			}
 		}
 	}()
-	err := cmd.Run()
+	if started {
+		err = cmd.Wait()
+	}
+	timedOut := ctx.Err() == context.DeadlineExceeded
 	signal.Stop(sigs)
 	close(sigs)
-	wasStopped := len(stopped) > 0
+	<-forwarded
+	var stoppedBy os.Signal
+	if len(stopped) > 0 {
+		stoppedBy = <-stopped
+	}
+	// Who stopped it: SIGINT and SIGHUP are a person (Ctrl-C, a closed terminal): cancelled.
+	// SIGTERM is what a time limit sends (timeout(1), systemd's TimeoutStartSec) as well as a
+	// stop: beacon can't tell them apart, and a hung job read as cancelled reaches nobody, so
+	// it's a failure. --limit is the job's own time limit: a failure that says so.
+	byPerson := stoppedBy == syscall.SIGINT || stoppedBy == syscall.SIGHUP
 
 	run := &spec.Run{Type: "run", Component: component, ID: id, StartedAt: start, EndedAt: time.Now().UTC().Truncate(time.Second),
 		Trigger: *trigger, Unit: truncate(filepath.Base(argv[0]), 200)} // not the arguments: they may hold secrets
 	code := 0
 	var exitErr *exec.ExitError
+	var why string
 	switch {
+	case timedOut:
+		code = 124 // as timeout(1)
+		run.Outcome = spec.Failure
+		why = "timed out after " + limit.String() + " (beacon exec --limit)"
 	case err == nil:
 		run.Outcome = spec.Success
 	case errors.As(err, &exitErr):
@@ -263,13 +295,19 @@ func cmdExec(args []string) error {
 			code = 128 + int(ws.Signal())
 		}
 		run.Outcome = spec.Failure
-		if wasStopped || code == 129 || code == 130 || code == 143 {
+		switch {
+		case byPerson || (stoppedBy == nil && (code == 129 || code == 130)):
 			run.Outcome = spec.Cancelled
+		case stoppedBy == syscall.SIGTERM:
+			why = "stopped by SIGTERM: a time limit (timeout, systemd's TimeoutStartSec) or a stop"
 		}
 	default: // couldn't start it
 		code = 127
 		run.Outcome = spec.Failure
 		out.Write([]byte(err.Error()))
+	}
+	if why != "" {
+		out.Write([]byte("\n" + why))
 	}
 	run.ExitCode = &code
 	if run.Outcome != spec.Success {
@@ -534,7 +572,7 @@ func parseItem(s string) (spec.Item, error) {
 // ---------------------------------------------------------------- check
 
 const checkUsage = "usage: beacon check --envelope|--served|--component|--adapter|--run|--definition FILE|-\n" +
-	"       beacon check --definitions DIR [--only ID,...] [--timeout 30s]"
+	"       beacon check --definitions DIR [--only ID,...] [--timeout 30s] [--strict]"
 
 // documentKinds are the schema's document kinds, each with its validator.
 var documentKinds = map[string]func([]byte) error{
@@ -576,6 +614,7 @@ func cmdCheck(args []string) error {
 	defsDir := fs.String("definitions", "", "run each definition's adapters in DIR once and check their output")
 	only := fs.String("only", "", "with --definitions: only these ids (comma-separated)")
 	timeout := fs.Duration("timeout", 30*time.Second, "with --definitions: time limit per adapter")
+	strict := fs.Bool("strict", false, "with --definitions: a state adapter saying fail or unknown is bad")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -589,7 +628,7 @@ func cmdCheck(args []string) error {
 	if *defsDir != "" {
 		n++
 	}
-	if n != 1 || fs.NArg() > 0 || (*only != "" && *defsDir == "") {
+	if n != 1 || fs.NArg() > 0 || ((*only != "" || *strict) && *defsDir == "") {
 		return usageError{checkUsage}
 	}
 	if *defsDir != "" {
@@ -602,7 +641,7 @@ func cmdCheck(args []string) error {
 		if *only != "" && len(ids) == 0 {
 			return usageError{checkUsage}
 		}
-		lines, bad := collect.CheckDefinitions(context.Background(), *defsDir, ids, *timeout)
+		lines, bad := collect.CheckDefinitions(context.Background(), *defsDir, ids, *timeout, *strict)
 		for _, l := range lines {
 			fmt.Println(l)
 		}

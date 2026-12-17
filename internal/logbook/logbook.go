@@ -9,12 +9,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/eemax/beacon/internal/spec"
 )
 
 // Entry is a run or an event (spec.Run, spec.Event): validated, with a Seq to set.
@@ -37,19 +38,78 @@ func (l Log) lock() (func(), error) {
 	return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
 }
 
+// nextSeq is the seq the next entry gets: what .seq says, and never at or below a seq the
+// log already holds. .seq can lag the log (a crash after the lines, before .seq) or be
+// missing, empty or corrupt (a crash while it was written by an older beacon): the log's
+// own seqs win then, so a number is never reused and the log never stops on it.
 func (l Log) nextSeq() (int64, error) {
 	data, err := os.ReadFile(l.Path + ".seq")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, err
+	}
+	n, perr := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil || perr != nil || n < 1 {
+		// No usable .seq: the whole log says where it got to.
+		var last int64
+		if err := l.scan(func(h head, _ []byte) bool { last = max(last, h.Seq); return true }); err != nil {
+			return 0, err
+		}
+		return last + 1, nil
+	}
+	last, err := l.lastSeq()
+	if err != nil {
+		return 0, err
+	}
+	return max(n, last+1), nil
+}
+
+// tailBytes is how much of the log's end lastSeq reads: the last few entries.
+const tailBytes = 64 << 10
+
+// lastSeq is the highest seq among the log's last entries (0 when there's none).
+func (l Log) lastSeq() (int64, error) {
+	f, err := os.Open(l.Path)
 	if errors.Is(err, os.ErrNotExist) {
-		return 1, nil
+		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	n, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
-	if err != nil || n < 1 {
-		return 0, fmt.Errorf("%s.seq: corrupt (%q)", l.Path, data)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
 	}
-	return n, nil
+	off := max(info.Size()-tailBytes, 0)
+	buf := make([]byte, info.Size()-off)
+	if _, err := f.ReadAt(buf, off); err != nil {
+		return 0, err
+	}
+	var last int64
+	for _, line := range bytes.Split(buf, []byte{'\n'}) {
+		var h head
+		if json.Unmarshal(line, &h) == nil {
+			last = max(last, h.Seq)
+		}
+	}
+	return last, nil
+}
+
+// endLine ends a line a short write left without its newline (a full disk, a crash), so the
+// next entry starts a line of its own: the torn fragment is skipped as one, nothing else.
+func endLine(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return err
+	}
+	last := make([]byte, 1)
+	if _, err := f.ReadAt(last, info.Size()-1); err != nil {
+		return err
+	}
+	if last[0] != '\n' {
+		_, err = f.Write([]byte{'\n'})
+	}
+	return err
 }
 
 // Append validates the entries, gives each the next seq and appends them. Returns the seqs.
@@ -81,8 +141,12 @@ func (l Log) Append(entries ...Entry) ([]int64, error) {
 		buf.Write(line)
 		buf.WriteByte('\n')
 	}
-	f, err := os.OpenFile(l.Path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(l.Path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
 	if err != nil {
+		return nil, err
+	}
+	if err := endLine(f); err != nil {
+		f.Close()
 		return nil, err
 	}
 	if _, err := f.Write(buf.Bytes()); err != nil {
@@ -92,9 +156,9 @@ func (l Log) Append(entries ...Entry) ([]int64, error) {
 	if err := f.Close(); err != nil {
 		return nil, err
 	}
-	// The sidecar is written after the lines: a crash in between can only skip numbers,
-	// never reuse them (the next Append reads the seq from here).
-	return seqs, os.WriteFile(l.Path+".seq", []byte(strconv.FormatInt(next, 10)+"\n"), 0o644)
+	// The sidecar is written after the lines, atomically: a crash in between leaves it behind
+	// the log, and nextSeq reads past it in the log itself.
+	return seqs, spec.WriteFileAtomic(l.Path+".seq", []byte(strconv.FormatInt(next, 10)+"\n"), 0o644)
 }
 
 type head struct {

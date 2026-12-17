@@ -38,7 +38,7 @@ Every component has a **class**, which says what its levels mean to a hub:
 
 | Class | What it is | Leads to a failure (the owner is told) | Leads to a suggestion (someone looks within days) |
 |---|---|---|---|
-| `service` (the default) | something people rely on: a job, a service, a backup, the host | a `fail` status or check · the latest run failed (until a later run succeeds) · a missed run · stale state | every `warn` · a cancelled run · `reporting` |
+| `service` (the default) | something people rely on: a job, a service, a backup, the host | a `fail` status or check · the latest run failed (until a later run succeeds) · a missed run · stale state · `reporting` past the hub's bound | every `warn` · a cancelled run · `reporting` |
 | `advisory` | advice about the box: a doctor's findings, outdated software, a cost note, a coverage gap | never | anything not ok: a `fail` or `warn` status or check, a failed, cancelled or missed run, stale state, `reporting` |
 | `list` | a list of things (work to do, things waiting on someone), held in `items` | never | as `advisory` |
 
@@ -143,11 +143,22 @@ the exact time in the reader's time zone on hover).
 | `last_good_at` | yes | when the adapter last printed a valid document, or `null` if it never has |
 
 It is present only while the component's state adapter fails (an error, a timeout, a
-non-zero exit) or prints an invalid document, and gone at its next valid one. Meanwhile the
-rest of the component is the adapter's last good output (`status`, `summary`, its gauges,
-checks, links and items; none if there was none), and beacon's own parts stay current: the
-runs, `schedule`, `running`, the services' and the probes' gauges and checks. A hub reads
-`reporting` as "reporting broken" (a suggestion), never as the component failing.
+non-zero exit) or prints an invalid document, or while its definition is invalid, and gone
+at the next valid one. Meanwhile beacon's own parts stay current: the runs, `schedule`,
+`running`, the services' and the probes' gauges and checks.
+
+The rest of the component is the adapter's last good output (`status`, `summary`, its
+gauges, checks, links and items) only until `last_good_at` + `expect_every`: a reading no
+older than the component may go without an update. After that, and when there was none, it
+is `status: unknown` with none of the adapter's parts, so an old reading is never served as
+current. An invalid definition is the same: the component stays (its id, class, title,
+group, description and `expect_every` as they were), `unknown`, with `reporting` saying why,
+until the file is fixed or deleted.
+
+A hub reads `reporting` as "reporting broken": a suggestion, not the component failing, for
+a bound of the hub's own (lookout: 2 h from `since`, as for a source's reporting broken).
+Past it, on a component of class `service`, it is a failure: a report that has been broken
+that long may be hiding an outage.
 
 beacon adds its own check `beacon` (`warn`) while a run was logged without its run
 adapter's part or a timer in the definition isn't scheduled, with the reason in its detail.
@@ -180,13 +191,13 @@ by one per entry on this box, never reused) and `type`.
 | `component` | in the log | the component's `id` (`beacon run` takes it from its command line) |
 | `id` | in the log | unique per box (systemd's InvocationID, or a random id): `[A-Za-z0-9][A-Za-z0-9._:-]*`, at most 64 (`beacon run` makes one up when it's missing) |
 | `started_at`, `ended_at` | yes | `ended_at` not before `started_at` |
-| `outcome` | yes | `success`, `failure` or `cancelled` (stopped from outside) |
+| `outcome` | yes | `success`, `failure` or `cancelled` (stopped by someone: `systemctl stop`, Ctrl-C). A job a time limit stopped (it hung) is a `failure` |
 | `trigger` | no | `timer`, `manual`, `boot`, `dependency`, `other` |
-| `exit_code` | no | the process's exit status, an integer |
+| `exit_code` | no | the process's exit status, an integer (128 + the signal when killed); absent when its main command never ran (an `ExecStartPre` failed) |
 | `unit` | no | the systemd unit or command that ran (at most 200) |
 | `summary` | no | one line (at most 500) |
 | `stats` | no | at most 100 metrics: what the run produced |
-| `error` | no | why it failed, at most 2000 characters (the end of its output if nothing better) |
+| `error` | no | why it failed, at most 2000 characters (the end of its output if nothing better; beacon masks what looks like a secret in what it took from output) |
 | `artifacts` | no | at most 10 links: what it made |
 
 **Event:**
@@ -368,8 +379,8 @@ can note).
   days; everything else is shown and charted, and never reaches anyone. Each is shown with
   its reason.
 - **Reporting broken**: a component's `reporting` reads as its reporting broken, a
-  suggestion, never as the component failing; its runs, services and probes are still
-  judged. An answer that isn't schema 3 reads as the whole source's reporting broken.
+  suggestion, not the component failing, until the hub's bound (lookout: 2 h); past it, a
+  `service` component's is a failure. Its runs, services and probes are judged meanwhile. An answer that isn't schema 3 reads as the whole source's reporting broken.
 - **Status per component**, worst of: latest run failed (until a later run succeeds) ·
   **missed** (`schedule.next_at + grace` passed with no run started) · a check failing or
   warning · **stale** state · the producer's `status`. Always shown with its reason.

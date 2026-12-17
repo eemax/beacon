@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/eemax/beacon/internal/logbook"
 	"github.com/eemax/beacon/internal/spec"
@@ -42,5 +43,32 @@ func TestExecErrorRedacted(t *testing.T) {
 	cmdExec([]string{"sync", "--", "sh", "-c", "echo 'connecting to postgres://app:hunter2pw@db/app' >&2; exit 1"})
 	if r := lastRun(t, dir); strings.Contains(r.Error, "hunter2pw") {
 		t.Fatalf("the served run's error holds the password: %q", r.Error)
+	}
+}
+
+// S5: a person's Ctrl-C (SIGINT to beacon exec) is still cancelled.
+func TestExecSIGINTIsCancelled(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BEACON_DATA", dir)
+	t.Setenv("BEACON_ETC", dir)
+	cmdExec([]string{"backup", "--", "sh", "-c", "kill -INT $PPID; sleep 2"})
+	if r := lastRun(t, dir); r.Outcome != spec.Cancelled {
+		t.Fatalf("Ctrl-C: logged %q (exit %d), want cancelled", r.Outcome, *r.ExitCode)
+	}
+}
+
+// S5: --limit stops a hung job and logs it as a failure that says it timed out (exit 124).
+func TestExecLimitIsFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BEACON_DATA", dir)
+	t.Setenv("BEACON_ETC", dir)
+	start := time.Now()
+	err := cmdExec([]string{"backup", "--limit", "300ms", "--", "sleep", "30"})
+	r := lastRun(t, dir)
+	if r.Outcome != spec.Failure || *r.ExitCode != 124 || !strings.Contains(r.Error, "timed out after 300ms") || err == nil {
+		t.Fatalf("limit: %q exit %d error %q (%v)", r.Outcome, *r.ExitCode, r.Error, err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("took %s: the job wasn't stopped at its limit", time.Since(start))
 	}
 }

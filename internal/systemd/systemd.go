@@ -1,16 +1,27 @@
 package systemd
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+// ErrNoUnit is Show's error for a unit systemd hasn't loaded: it doesn't exist (not-found),
+// or it's masked or broken. A unit a definition names that is gone is a failure, not a note.
+var ErrNoUnit = errors.New("no such unit")
 
 type Unit struct {
 	Name         string
 	Type         string
 	InvocationID string
-	ActiveState  string // active, activating, deactivating, inactive, failed, …
-	Result       string // success, exit-code, signal, timeout, …
-	Start, Exit  time.Time
-	ExitCode     int // ExecMainCode: 1 exited, 2 killed, 3 dumped
-	ExitStatus   int // exit status, or the signal number when killed
+	ActiveState  string    // active, activating, deactivating, inactive, failed, …
+	Result       string    // success, exit-code, signal, timeout, …
+	Start, Exit  time.Time // ExecMainStartTimestamp, ExecMainExitTimestamp: zero when the main command never ran
+	// When the invocation left and re-entered inactive (or failed): a run whose main command
+	// never ran (an ExecStartPre failed) has only these.
+	InactiveExit, InactiveEnter time.Time
+	LoadState                   string // loaded, not-found, masked, …
+	ExitCode                    int    // ExecMainCode: 1 exited, 2 killed, 3 dumped
+	ExitStatus                  int    // exit status, or the signal number when killed
 	// Services.
 	SubState    string
 	ActiveSince time.Time // ActiveEnterTimestamp

@@ -33,6 +33,7 @@ import (
 	"github.com/eemax/beacon/internal/host"
 	"github.com/eemax/beacon/internal/logbook"
 	"github.com/eemax/beacon/internal/probe"
+	"github.com/eemax/beacon/internal/redact"
 	"github.com/eemax/beacon/internal/spec"
 	"github.com/eemax/beacon/internal/statefile"
 	"github.com/eemax/beacon/internal/systemd"
@@ -47,6 +48,14 @@ type Config struct {
 	Timeout     time.Duration
 	Now         func() time.Time
 }
+
+// systemd, as collect reads it: package seams, so tests can stand in for a box's systemd.
+var (
+	systemdSupported = systemd.Supported
+	showUnit         = systemd.Show
+	listTimers       = systemd.Timers
+	journal          = systemd.Journal
+)
 
 // Definition says what a component is and where its data comes from
 // (/etc/beacon/components.d/<id>.json).
@@ -133,6 +142,15 @@ func (d *Definition) validate() error {
 		c.Schedule = &spec.Schedule{Grace: d.Schedule.Grace, Every: d.Schedule.Every}
 	}
 	return c.Validate()
+}
+
+// expectEvery is the definition's expect_every, 10m when unset (or unreadable, which
+// validate refuses).
+func (d *Definition) expectEvery() time.Duration {
+	if every, err := spec.ParseDuration(d.ExpectEvery); err == nil && every > 0 {
+		return every
+	}
+	return 10 * time.Minute
 }
 
 // class is the definition's class, service when unset.
@@ -227,7 +245,16 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		}
 	}
 
-	defs, _ := Definitions(cfg.Definitions)
+	defs, invalid := Definitions(cfg.Definitions)
+	// Definitions that are there but invalid (a typo in a deploy, a field this beacon refuses):
+	// their components stay, reading as reporting broken, until the file is fixed or deleted.
+	broken := map[string]string{}
+	for _, inv := range invalid {
+		id, _ := strings.CutSuffix(strings.TrimPrefix(inv.File, "components.d/"), ".json")
+		if spec.ValidName(id) && id != "host" && defs[id] == nil {
+			broken[id] = inv.File + ": " + inv.Error
+		}
+	}
 
 	// The host. Units a definition names are left to their component.
 	if cfg.HostFeed && host.Supported {
@@ -257,8 +284,8 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	for _, d := range defs {
 		needTimers = needTimers || (d.Systemd != nil && len(d.Systemd.Timers) > 0)
 	}
-	if needTimers && systemd.Supported {
-		timers, _ = systemd.Timers()
+	if needTimers && systemdSupported {
+		timers, _ = listTimers()
 	}
 
 	// Runs of `beacon exec` whose process is gone (killed with the box, OOM, …). A marker
@@ -284,25 +311,34 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	sort.Strings(defined)
 
 	// Components of definitions removed since the last collect go, with their history of
-	// starts (or they'd come back as exec-only components below).
+	// starts (or they'd come back as exec-only components below) and their adapter's kept
+	// output (a definition added again starts clean). Only a deleted file removes one: an
+	// invalid one keeps it.
 	statefile.Update(cfg.State, func(s *statefile.State) error {
 		for _, old := range s.Defined {
-			if defs[old] == nil {
+			if defs[old] == nil && broken[old] == "" {
 				os.Remove(filepath.Join(cfg.Components, old+".json"))
+				os.Remove(goodPath(cfg, old))
+				os.Remove(cachePath(cfg, old))
 				delete(s.LastStart, old)
 				res.ok("%s: definition removed, component removed", old)
 			}
 		}
-		s.Defined = defined
+		s.Defined = slices.Sorted(slices.Values(append(slices.Collect(maps.Keys(broken)), defined...))) // apart: broken ids aren't in defs
 		return nil
 	})
+	for _, id := range slices.Sorted(maps.Keys(broken)) {
+		if err := brokenComponent(cfg, id, broken[id], now, res); err != nil {
+			res.fail("%s: %v", id, err)
+		}
+	}
 
 	// Components that only have `beacon exec`/`beacon run` runs need no definition: they
 	// get a plain one while they've run within the log's 90 days, or run now.
 	st, _ = statefile.Read(cfg.State)
 	implicit := map[string]bool{}
 	add := func(id string) {
-		if defs[id] == nil && id != "host" && spec.ValidName(id) {
+		if defs[id] == nil && broken[id] == "" && id != "host" && spec.ValidName(id) {
 			implicit[id] = true
 		}
 	}
@@ -358,23 +394,31 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 func component(ctx context.Context, cfg Config, d *Definition, timers []systemd.Timer, now time.Time, res *Result) error {
 	c := &spec.Component{ID: d.ID, Class: d.class(), Title: d.Title, Group: d.Group, Description: d.Description, UpdatedAt: now, ExpectEvery: d.ExpectEvery}
 	if c.ExpectEvery == "" {
-		c.ExpectEvery = "10m"
+		c.ExpectEvery = "10m" // = expectEvery's default
 	}
 	var notes []string
 	var services []systemd.Unit
+	var gone []spec.Check              // units the definition names that systemd doesn't have
 	shown := map[string]systemd.Unit{} // the units looked at, for the timers below
 
 	// systemd: a job's new invocations become runs, one in progress becomes `running`;
 	// services are looked at below.
 	if d.Systemd != nil {
-		if !systemd.Supported {
+		if !systemdSupported {
 			notes = append(notes, "systemd units listed, but systemd isn't available here")
 		}
 		for _, name := range d.Systemd.Units {
-			if !systemd.Supported {
+			if !systemdSupported {
 				break
 			}
-			u, err := systemd.Show(name)
+			u, err := showUnit(name)
+			if errors.Is(err, systemd.ErrNoUnit) {
+				// The definition names it and it's gone (uninstalled, renamed, masked): what
+				// it was for isn't happening.
+				gone = append(gone, spec.Check{Name: "active", Status: spec.Fail, Labels: spec.Labels{"unit": strings.TrimSuffix(name, ".service")},
+					Detail: truncate(strings.TrimPrefix(err.Error(), name+": "), 500)})
+				continue
+			}
 			if err != nil {
 				notes = append(notes, err.Error())
 				continue
@@ -383,6 +427,15 @@ func component(ctx context.Context, cfg Config, d *Definition, timers []systemd.
 			if !u.Job() {
 				services = append(services, u)
 				continue
+			}
+			// A run whose main command never ran (an ExecStartPre failed, or it's still in
+			// one) has no main start: systemd resets it as the unit starts. Its run spans
+			// leaving inactive to entering it again.
+			if u.Start.IsZero() && u.InvocationID != "" && !u.InactiveExit.IsZero() && (u.Running() || u.Result != "success") {
+				u.Start = u.InactiveExit
+				if !u.Running() {
+					u.Exit = u.InactiveEnter
+				}
 			}
 			if u.Running() && !u.Start.IsZero() {
 				c.Running = &spec.Running{ID: u.InvocationID, StartedAt: u.Start, Trigger: trigger(d, u, timers)}
@@ -405,6 +458,10 @@ func component(ctx context.Context, cfg Config, d *Definition, timers []systemd.
 		}
 	}
 	svcSummary := serviceState(cfg, d, services, now, c, res)
+	c.Checks = append(c.Checks, gone...)
+	for _, k := range gone {
+		svcSummary = strings.TrimPrefix(svcSummary+", "+k.Labels["unit"]+" "+k.Detail, ", ")
+	}
 
 	// `beacon exec` runs in progress.
 	st, _ := statefile.Read(cfg.State)
@@ -423,12 +480,12 @@ func component(ctx context.Context, cfg Config, d *Definition, timers []systemd.
 				s.Grace = d.Schedule.Grace
 			}
 		}
-		if d.Systemd != nil && systemd.Supported {
+		if d.Systemd != nil && systemdSupported {
 			running := func(unit string) bool {
 				u, ok := shown[unit]
 				if !ok {
 					var err error
-					if u, err = systemd.Show(unit); err != nil {
+					if u, err = showUnit(unit); err != nil {
 						return false
 					}
 					shown[unit] = u
@@ -460,12 +517,15 @@ func component(ctx context.Context, cfg Config, d *Definition, timers []systemd.
 	// State adapter: gauges, checks, summary, status, links, items. When it fails, times
 	// out or prints an invalid document, the component keeps its last good output with
 	// `reporting` set: a broken report is never the app being down.
+	// Until fit, c.Gauges and c.Checks are beacon's own (services, units, probes, its note):
+	// the adapter's are kept apart, and get only the room beacon's own leave.
+	var adapter spec.Adapter
 	if d.State != "" {
 		so, rep := adapterState(ctx, cfg, d, now)
+		adapter = so
 		c.Status, c.Summary, c.Links, c.Items, c.Reporting = so.Status, so.Summary, so.Links, so.Items, rep
-		c.Gauges, c.Checks = append(so.Gauges, c.Gauges...), append(so.Checks, c.Checks...) // the adapter's first
 	}
-	// Probes: rows of their own (probe=…), after the adapter's, so they're never lost to it.
+	// Probes: rows of their own (probe=…).
 	for i, p := range d.Probes {
 		g, k := probe.Run(ctx, p, now)
 		for j := range g {
@@ -482,15 +542,55 @@ func component(ctx context.Context, cfg Config, d *Definition, timers []systemd.
 	if msg := st.RunAdapter[d.ID]; msg != "" {
 		notes = append(notes, "last run logged without its stats: "+msg)
 	}
-	if len(notes) > 0 && len(c.Checks) < 50 {
+	if len(notes) > 0 {
 		c.Checks = append(c.Checks, spec.Check{Name: "beacon", Status: spec.Warn, Detail: truncate(strings.Join(notes, "; "), 500)})
 	}
-	fit(c)
+	fit(c, adapter.Gauges, adapter.Checks)
 	if err := spec.WriteComponent(cfg.Components, c); err != nil {
 		return err
 	}
 	res.Updated = append(res.Updated, d.ID)
 	return nil
+}
+
+// brokenComponent writes the component of a definition that is there but invalid: what the
+// last one said of it (id, class, title, group, description, expect_every) kept, unknown,
+// and reporting broken with why. last_good_at is when it was last properly collected (or its
+// adapter's, if that was failing already), so a hub's bound counts from the right time.
+func brokenComponent(cfg Config, id, why string, now time.Time, res *Result) error {
+	c := &spec.Component{ID: id, Class: spec.Service, UpdatedAt: now, ExpectEvery: "10m", Status: spec.Unknown,
+		Summary: "not watched: its definition is invalid"}
+	msg := truncate("definition invalid: "+oneLine(why), 500)
+	rep := &spec.Reporting{Error: msg, Since: now}
+	old, ok, _ := spec.LoadComponent(cfg.Components, id)
+	if ok {
+		c.Class, c.Title, c.Group, c.Description = old.Class, old.Title, old.Group, old.Description
+		if old.ExpectEvery != "" {
+			c.ExpectEvery = old.ExpectEvery
+		}
+		if r := old.Reporting; r != nil {
+			rep.LastGoodAt = r.LastGoodAt
+			if strings.HasPrefix(r.Error, "definition invalid: ") {
+				rep.Since = r.Since
+			}
+		} else {
+			last := old.UpdatedAt
+			rep.LastGoodAt = &last
+		}
+	}
+	c.Reporting = rep
+	if err := spec.WriteComponent(cfg.Components, c); err != nil {
+		return err
+	}
+	if rep.Since.Equal(now) {
+		res.ok("%s: definition invalid, component kept as reporting broken: %s", id, why)
+	}
+	res.Updated = append(res.Updated, id)
+	return nil
+}
+
+func cachePath(cfg Config, id string) string {
+	return filepath.Join(filepath.Dir(cfg.State), "cache", id+".json")
 }
 
 // cached is a state adapter's last result (stdout, or why it failed), for state_every.
@@ -553,9 +653,13 @@ func adapterState(ctx context.Context, cfg Config, d *Definition, now time.Time)
 	msg := truncate("state adapter failed: "+oneLine(err.Error()), 500)
 	rep := &spec.Reporting{Error: msg, Since: good.FailingSince}
 	if !good.At.IsZero() {
+		last := good.At
+		rep.LastGoodAt = &last
+	}
+	// The kept output stands in only while it's no older than the component may go without an
+	// update: past that it would be an old reading served as current (SPEC → reporting).
+	if !good.At.IsZero() && now.Sub(good.At) <= d.expectEvery() {
 		if kept, kerr := spec.ParseAdapter(good.Out); kerr == nil {
-			last := good.At
-			rep.LastGoodAt = &last
 			return *kept, rep
 		}
 	}
@@ -567,7 +671,7 @@ func adapterState(ctx context.Context, cfg Config, d *Definition, now time.Time)
 // at is when the output was produced.
 func stateAdapter(ctx context.Context, cfg Config, d *Definition, now time.Time) (out []byte, at time.Time, err error) {
 	every, _ := spec.ParseDuration(d.StateEvery)
-	path := filepath.Join(filepath.Dir(cfg.State), "cache", d.ID+".json")
+	path := cachePath(cfg, d.ID)
 	if every > 0 {
 		var c cached
 		if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &c) == nil && now.Sub(c.At) < every && !c.At.After(now) {
@@ -594,31 +698,82 @@ func stateAdapter(ctx context.Context, cfg Config, d *Definition, now time.Time)
 	return out, now, err
 }
 
-// fit keeps a component within the SPEC limits once the adapter's, the services' and the
-// probes' parts are together: a series that appears twice keeps its first value, and the
-// lists are cut at their maximums (at most 6 headline numbers).
-func fit(c *spec.Component) {
+// The SPEC limits on a component's lists.
+const maxGauges, maxChecks = 100, 50
+
+// fit puts the adapter's gauges and checks in front of beacon's own (c.Gauges, c.Checks:
+// the services', the units', the probes' and its note) within the SPEC limits. beacon's own
+// are never cut for the adapter's: the adapter gets the room they leave. A series that
+// appears twice keeps its first value (the adapter's), and at most 6 are headline numbers.
+// Checks that must be cut go ok first, from the end, so a failing one is never dropped
+// while an ok one stays.
+func fit(c *spec.Component, adapterGauges []spec.Metric, adapterChecks []spec.Check) {
 	seen := map[string]bool{}
-	gauges := c.Gauges[:0:0]
-	primary := 0
-	for _, m := range c.Gauges {
-		if seen[m.SeriesID()] || len(gauges) == 100 {
-			continue
+	unique := func(ms []spec.Metric) []spec.Metric {
+		out := ms[:0:0]
+		for _, m := range ms {
+			if !seen[m.SeriesID()] {
+				seen[m.SeriesID()] = true
+				out = append(out, m)
+			}
 		}
-		seen[m.SeriesID()] = true
-		if m.Primary {
+		return out
+	}
+	ag := unique(adapterGauges)
+	own := unique(c.Gauges)
+	if len(own) > maxGauges {
+		own = own[:maxGauges]
+	}
+	if len(ag) > maxGauges-len(own) {
+		ag = ag[:maxGauges-len(own)]
+	}
+	gauges := append(ag, own...)
+	primary := 0
+	for i := range gauges {
+		if gauges[i].Primary {
 			if primary == 6 {
-				m.Primary = false
+				gauges[i].Primary = false
 			} else {
 				primary++
 			}
 		}
-		gauges = append(gauges, m)
 	}
 	c.Gauges = gauges
-	if len(c.Checks) > 50 {
-		c.Checks = c.Checks[:50]
+	ownChecks := keepWorst(c.Checks, maxChecks)
+	c.Checks = append(keepWorst(adapterChecks, maxChecks-len(ownChecks)), ownChecks...)
+}
+
+// keepWorst cuts checks to at most n, in order, dropping the least severe from the end first
+// (ok and unknown, then warn, then fail).
+func keepWorst(checks []spec.Check, n int) []spec.Check {
+	if len(checks) <= n {
+		return checks
 	}
+	rank := func(s spec.Status) int {
+		switch s {
+		case spec.Fail:
+			return 2
+		case spec.Warn:
+			return 1
+		}
+		return 0
+	}
+	drop := make([]bool, len(checks))
+	cut := len(checks) - n
+	for level := 0; level <= 2 && cut > 0; level++ {
+		for i := len(checks) - 1; i >= 0 && cut > 0; i-- {
+			if !drop[i] && rank(checks[i].Status) == level {
+				drop[i], cut = true, cut-1
+			}
+		}
+	}
+	out := make([]spec.Check, 0, n)
+	for i, k := range checks {
+		if !drop[i] {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 // serviceState adds a long-running unit's facts to the component (an "active" check, and
@@ -668,16 +823,17 @@ func serviceState(cfg Config, d *Definition, units []systemd.Unit, now time.Time
 					title = fmt.Sprintf("%s crashed and was restarted by systemd (%d times)", u.Name, n)
 				}
 				events = append(events, &spec.Event{Type: "event", ID: NewID(), At: now, Kind: "service", Component: d.ID, Title: title,
-					Detail: truncate(lastLines(systemd.Journal(prev.Invocation, 15), 2000), 2000)})
+					Detail: truncate(lastLines(journal(prev.Invocation, 15), 2000), 2000)})
 			case u.ActiveState == "failed" && prev.State != "failed":
 				events = append(events, &spec.Event{Type: "event", ID: NewID(), At: now, Kind: "service", Component: d.ID, Title: u.Name + " failed",
-					Detail: truncate(lastLines(systemd.Journal(u.InvocationID, 15), 2000), 2000)})
+					Detail: truncate(lastLines(journal(u.InvocationID, 15), 2000), 2000)})
 			}
 			s.Services[u.Name] = statefile.Service{Invocation: u.InvocationID, Restarts: u.Restarts, State: u.ActiveState}
 		}
 		return nil
 	})
 	for _, e := range events {
+		e.Detail = redact.String(e.Detail) // a journal's lines
 		if _, err := (logbook.Log{Path: cfg.Log}).Append(e); err != nil {
 			res.fail("%s: service event: %v", d.ID, err)
 		} else {
@@ -749,7 +905,9 @@ func runFromUnit(d *Definition, u systemd.Unit, timers []systemd.Timer) *spec.Ru
 	if u.ExitCode == 2 || u.ExitCode == 3 { // killed or dumped: status is the signal
 		code = 128 + u.ExitStatus
 	}
-	run.ExitCode = &code
+	if u.ExitCode != 0 { // 0: the main command never ran (an ExecStartPre failed): no exit code
+		run.ExitCode = &code
+	}
 	switch {
 	case u.Result == "success":
 		run.Outcome = spec.Success
@@ -761,7 +919,7 @@ func runFromUnit(d *Definition, u systemd.Unit, timers []systemd.Timer) *spec.Ru
 		run.Outcome = spec.Failure
 	}
 	if run.Outcome != spec.Success {
-		run.Error = truncate(lastLines(systemd.Journal(u.InvocationID, 30), 2000), 2000)
+		run.Error = truncate(lastLines(journal(u.InvocationID, 30), 2000), 2000)
 		if run.Error == "" {
 			run.Error = "result: " + u.Result
 		}
@@ -796,6 +954,9 @@ func FinishRun(ctx context.Context, cfg Config, d *Definition, run *spec.Run) er
 			fmt.Fprintf(os.Stderr, "%s: run adapter: %s\n", run.Component, adapterErr)
 		}
 	}
+	// What a command printed is served: its secrets are masked first (exec's output tail, a
+	// unit's journal, a run adapter's error).
+	run.Error, run.Summary = redact.String(run.Error), redact.String(run.Summary)
 	if _, err := (logbook.Log{Path: cfg.Log}).Append(run); err != nil {
 		return err
 	}
@@ -846,15 +1007,18 @@ func mergeRunAdapter(out []byte, run spec.Run) (spec.Run, error) {
 // CheckDefinitions is `beacon check --definitions`: it runs each definition's state
 // adapter (checked as an adapter) and run adapter (checked as a run: its document merged
 // into a finished run of the component) once, with BEACON_COMPONENT set, and returns a
-// line per definition, "ok <id>" or "BAD <id>: <why>", and how many are bad. only limits
-// it to those ids (an id without a definition is bad). A dir it can't read, or one with
-// no definition in it, is bad too. It needs no systemd and writes nothing.
-func CheckDefinitions(ctx context.Context, dir string, only []string, timeout time.Duration) ([]string, int) {
+// line per definition, "ok <id>" or "BAD <id>: <why>", and how many are bad. The ok line
+// shows the state adapter's own verdict, "ok <id> (status fail: <summary>)": a valid
+// document can still say the app is down, or that the adapter couldn't look. strict makes
+// that a BAD line: a state adapter saying fail or unknown at deploy fails the gate. only
+// limits it to those ids (an id without a definition is bad). A dir it can't read, or one
+// with no definition in it, is bad too. It needs no systemd and writes nothing.
+func CheckDefinitions(ctx context.Context, dir string, only []string, timeout time.Duration, strict bool) ([]string, int) {
 	var lines []string
 	bad := 0
-	report := func(id string, problems []string) {
+	report := func(id, verdict string, problems []string) {
 		if len(problems) == 0 {
-			lines = append(lines, "ok "+id)
+			lines = append(lines, strings.TrimSpace("ok "+id+" "+verdict))
 			return
 		}
 		bad++
@@ -869,7 +1033,7 @@ func CheckDefinitions(ctx context.Context, dir string, only []string, timeout ti
 	// is bad, never a pass that checked nothing.
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		report(dir, []string{"definitions: " + oneLine(err.Error())})
+		report(dir, "", []string{"definitions: " + oneLine(err.Error())})
 		return lines, bad
 	}
 	for _, e := range entries {
@@ -887,17 +1051,31 @@ func CheckDefinitions(ctx context.Context, dir string, only []string, timeout ti
 			err = fmt.Errorf("id %q must match the file name", d.ID)
 		}
 		if err != nil {
-			report(id, []string{"definition: " + oneLine(err.Error())})
+			report(id, "", []string{"definition: " + oneLine(err.Error())})
 			continue
 		}
 		var problems []string
+		verdict := ""
 		if d.State != "" {
 			out, err := RunCommand(ctx, d.State, []string{"BEACON_COMPONENT=" + d.ID}, timeout)
+			var a *spec.Adapter
 			if err == nil {
-				_, err = spec.ParseAdapter(out)
+				a, err = spec.ParseAdapter(out)
 			}
 			if err != nil {
 				problems = append(problems, "state adapter: "+truncate(oneLine(err.Error()), 300))
+			} else {
+				says := "no status"
+				if a.Status != "" {
+					says = "status " + string(a.Status)
+				}
+				if a.Summary != "" {
+					says += ": " + truncate(oneLine(a.Summary), 200)
+				}
+				verdict = "(" + says + ")"
+				if strict && (a.Status == spec.Fail || a.Status == spec.Unknown) {
+					problems = append(problems, "state adapter says "+strings.TrimPrefix(says, "status ")+" (--strict)")
+				}
 			}
 		}
 		if d.Run != "" {
@@ -915,16 +1093,16 @@ func CheckDefinitions(ctx context.Context, dir string, only []string, timeout ti
 				problems = append(problems, "run adapter: "+truncate(oneLine(err.Error()), 300))
 			}
 		}
-		report(id, problems)
+		report(id, verdict, problems)
 	}
 	for _, id := range only {
 		if !found[id] {
 			found[id] = true
-			report(id, []string{"no definition"})
+			report(id, "", []string{"no definition"})
 		}
 	}
 	if len(found) == 0 {
-		report(dir, []string{"no definitions"})
+		report(dir, "", []string{"no definitions"})
 	}
 	return lines, bad
 }
@@ -945,7 +1123,8 @@ func RunCommand(ctx context.Context, path string, env []string, timeout time.Dur
 		if ctx.Err() == context.DeadlineExceeded {
 			return nil, fmt.Errorf("%s: timed out after %s", filepath.Base(path), timeout)
 		}
-		if msg := lastLines(stderr.String(), 300); msg != "" {
+		// stderr becomes reporting.error, a warning or a gate's line: served, so masked.
+		if msg := redact.String(lastLines(stderr.String(), 300)); msg != "" {
 			return nil, fmt.Errorf("%s: %v: %s", filepath.Base(path), err, msg)
 		}
 		return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)

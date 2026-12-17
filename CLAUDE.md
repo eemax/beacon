@@ -19,5 +19,9 @@ step with SPEC.md and lookout's display rules.
   when a box should get the change; bump the last number by default, the middle one for a named
   feature, the first only for a breaking change and only on Max's say-so (his preferences,
   Building → Versions).
+- collect reads systemd through package seams (`showUnit`, `listTimers`, `journal`,
+  `systemdSupported` in internal/collect): `fakeSystemd` in collect/systemd_test.go drives
+  the unit paths (runs, services, missing units) on the Mac. What a real systemd reports
+  still needs the box.
 - Test systemd capture on a real box (ysera): cross-compile, copy to /tmp, run with
   `BEACON_DATA`/`BEACON_ETC` pointing at a temp dir, clean up after.

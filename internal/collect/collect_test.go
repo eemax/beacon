@@ -3,6 +3,7 @@ package collect
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -256,13 +257,45 @@ func TestServices(t *testing.T) {
 
 func TestFit(t *testing.T) {
 	c := &spec.Component{ID: "x", Class: spec.Service, UpdatedAt: time.Now()}
+	var adapter []spec.Metric
 	for i := 0; i < 8; i++ {
-		c.Gauges = append(c.Gauges, spec.Metric{Key: "a", Value: 1, Primary: true, Labels: spec.Labels{"n": strings.Repeat("x", i+1)}})
+		adapter = append(adapter, spec.Metric{Key: "a", Value: 1, Primary: true, Labels: spec.Labels{"n": strings.Repeat("x", i+1)}})
 	}
-	c.Gauges = append(c.Gauges, spec.Metric{Key: "a", Value: 2, Labels: spec.Labels{"n": "x"}}) // a duplicate
-	fit(c)
+	c.Gauges = append(c.Gauges, spec.Metric{Key: "a", Value: 2, Labels: spec.Labels{"n": "x"}}) // beacon's, a duplicate of the adapter's
+	fit(c, adapter, nil)
 	if err := c.Validate(); err != nil || len(c.Gauges) != 8 || c.Gauges[0].Value != 1 {
 		t.Fatalf("%v %+v", err, c.Gauges)
+	}
+}
+
+// M1: beacon's own gauges and checks are never cut for the adapter's; the adapter's are cut
+// ok first, so a fail it printed stays.
+func TestFitKeepsBeaconsOwn(t *testing.T) {
+	c := &spec.Component{ID: "x", Class: spec.Service, UpdatedAt: time.Now()}
+	var gauges []spec.Metric
+	for i := 0; i < 100; i++ {
+		gauges = append(gauges, spec.Metric{Key: fmt.Sprintf("g%d", i), Value: 1})
+	}
+	var checks []spec.Check
+	for i := 0; i < 49; i++ {
+		checks = append(checks, spec.Check{Name: fmt.Sprintf("c%d", i), Status: spec.OK})
+	}
+	checks = append(checks, spec.Check{Name: "last", Status: spec.Fail})
+	c.Gauges = []spec.Metric{{Key: "latency", Value: 3, Labels: spec.Labels{"probe": "api"}}}
+	c.Checks = []spec.Check{{Name: "reachable", Status: spec.Fail, Labels: spec.Labels{"probe": "api"}}, {Name: "beacon", Status: spec.Warn}}
+	fit(c, gauges, checks)
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Gauges) != 100 || c.Gauges[99].Key != "latency" || c.Gauges[98].Key != "g98" {
+		t.Fatalf("gauges: %d, last %s", len(c.Gauges), c.Gauges[len(c.Gauges)-1].Key)
+	}
+	var names []string
+	for _, k := range c.Checks {
+		names = append(names, k.Name)
+	}
+	if len(c.Checks) != 50 || strings.Join(names[45:], ",") != "c45,c46,last,reachable,beacon" {
+		t.Fatalf("checks: %d, ending %v", len(c.Checks), names[45:])
 	}
 }
 
@@ -496,16 +529,19 @@ func TestReportingCheckDefinitions(t *testing.T) {
 	write("env", map[string]any{"state": script(t, cfg.Definitions, "env.state", `[ "$BEACON_COMPONENT" = env ] && echo '{}'`)})
 	os.WriteFile(filepath.Join(cfg.Definitions, "broken.json"), []byte(`{"id":"broken","state_every":"5m"}`), 0o644)
 
-	lines, bad := CheckDefinitions(context.Background(), cfg.Definitions, nil, 2*time.Second)
+	lines, bad := CheckDefinitions(context.Background(), cfg.Definitions, nil, 2*time.Second, false)
 	got := map[string]string{}
 	for _, l := range lines {
 		status, rest, _ := strings.Cut(l, " ")
 		id, why, _ := strings.Cut(rest, ":")
+		if status == "ok" {
+			id, why, _ = strings.Cut(rest, " ") // ok <id> (status …)
+		}
 		got[id] = status + why
 	}
-	for _, id := range []string{"ok", "plain", "env"} {
-		if got[id] != "ok" {
-			t.Errorf("%s: %q", id, got[id])
+	for id, want := range map[string]string{"ok": "ok(status ok)", "plain": "ok", "env": "ok(no status)"} {
+		if got[id] != want {
+			t.Errorf("%s: %q, want %q", id, got[id], want)
 		}
 	}
 	for id, want := range map[string]string{"exit": "state adapter", "json": "state adapter", "class": "state adapter", "hang": "timed out",
@@ -518,10 +554,10 @@ func TestReportingCheckDefinitions(t *testing.T) {
 		t.Errorf("bad = %d: %v", bad, lines)
 	}
 	// Only the listed ones; an id without a definition is bad; all valid: none bad.
-	if lines, bad = CheckDefinitions(context.Background(), cfg.Definitions, []string{"ok", "plain"}, time.Second); bad != 0 || len(lines) != 2 {
+	if lines, bad = CheckDefinitions(context.Background(), cfg.Definitions, []string{"ok", "plain"}, time.Second, false); bad != 0 || len(lines) != 2 {
 		t.Errorf("only valid: %v (%d)", lines, bad)
 	}
-	if lines, bad = CheckDefinitions(context.Background(), cfg.Definitions, []string{"ok", "missing"}, time.Second); bad != 1 || lines[len(lines)-1] != "BAD missing: no definition" {
+	if lines, bad = CheckDefinitions(context.Background(), cfg.Definitions, []string{"ok", "missing"}, time.Second, false); bad != 1 || lines[len(lines)-1] != "BAD missing: no definition" {
 		t.Errorf("unknown id: %v (%d)", lines, bad)
 	}
 	if entries, _ := os.ReadDir(data); len(entries) != 0 {
@@ -533,16 +569,16 @@ func TestReportingCheckDefinitions(t *testing.T) {
 // definitions, is bad.
 func TestReportingCheckDefinitionsNothingToCheck(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "nope")
-	if lines, bad := CheckDefinitions(context.Background(), missing, nil, time.Second); bad != 1 || len(lines) != 1 || !strings.HasPrefix(lines[0], "BAD "+missing+": definitions:") {
+	if lines, bad := CheckDefinitions(context.Background(), missing, nil, time.Second, false); bad != 1 || len(lines) != 1 || !strings.HasPrefix(lines[0], "BAD "+missing+": definitions:") {
 		t.Errorf("missing dir: %v (%d)", lines, bad)
 	}
-	if lines, bad := CheckDefinitions(context.Background(), missing, []string{"a"}, time.Second); bad != 1 || len(lines) != 1 {
+	if lines, bad := CheckDefinitions(context.Background(), missing, []string{"a"}, time.Second, false); bad != 1 || len(lines) != 1 {
 		t.Errorf("missing dir with --only: %v (%d)", lines, bad)
 	}
 	empty := t.TempDir()
 	os.WriteFile(filepath.Join(empty, "notes.txt"), []byte("x"), 0o644)
 	os.WriteFile(filepath.Join(empty, ".hidden.json"), []byte(`{"id":".hidden"}`), 0o644)
-	if lines, bad := CheckDefinitions(context.Background(), empty, nil, time.Second); bad != 1 || len(lines) != 1 || lines[0] != "BAD "+empty+": no definitions" {
+	if lines, bad := CheckDefinitions(context.Background(), empty, nil, time.Second, false); bad != 1 || len(lines) != 1 || lines[0] != "BAD "+empty+": no definitions" {
 		t.Errorf("empty dir: %v (%d)", lines, bad)
 	}
 }

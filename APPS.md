@@ -165,6 +165,11 @@ Write it on failure too, with what's known (counts so far, `error`). A failed ru
 - **Exit 0 even when unhealthy.** Unhealthy is data, not a crash. Reserve non-zero for
   "couldn't even look": beacon reads that as the component's **reporting broken**, not as
   the app down (below).
+- **"Couldn't look" is never `fail`.** A missing credential, a database that won't open,
+  an upstream format the adapter doesn't understand, its own exception: exit non-zero (or
+  print `status: unknown`). `fail` means the app isn't doing its job now, and it pages; a
+  broken report must not. Catching your own exception and printing `fail` turns every
+  adapter bug into a page (vps-hetzner#11).
 - Includes the last run record (`last_run`), so one command answers everything.
 
 ```json
@@ -188,10 +193,12 @@ Write it on failure too, with what's known (counts so far, `error`). A failed ru
 ## When reporting breaks
 
 If the state adapter fails (it exits non-zero, times out, or prints a document beacon
-refuses), beacon doesn't call the app down. It keeps the component's last good state,
-keeps its runs, services and probes current, and adds `reporting` (the error, since when,
-and when the adapter last worked). The hub reads that as "reporting broken": a suggestion
-for an agent to fix the adapter, never a page about the app. So a change to the app that
+refuses), beacon doesn't call the app down. It keeps the component's last good state for
+up to `expect_every` (then `unknown`: an old reading is never served as current), keeps its
+runs, services and probes current, and adds `reporting` (the error, since when, and when
+the adapter last worked). The hub reads that as "reporting broken": a suggestion
+for an agent to fix the adapter, not a page about the app; only a report broken for 2 h
+pages (lookout), since by then it may be hiding an outage. So a change to the app that
 breaks its status output costs a suggestion, not a night's sleep; and the deploy check
 below keeps even that rare.
 
@@ -279,7 +286,7 @@ logs a deploy event after:
 # before the new version goes live: stage the new app, adapters and definitions in a
 # directory (not /etc/beacon/components.d, whose adapters call the version still
 # installed), with the definitions' commands pointing at the staged copy, and check that
-beacon check --definitions "$STAGE/components.d" --only <id> || exit 1
+beacon check --definitions "$STAGE/components.d" --only <id> --strict || exit 1
 # only then install: move $STAGE into place
 
 # after: a deploy event, so changes line up with what happened on the timeline
@@ -294,7 +301,9 @@ Check the staged copy, never the installed one: the installed definitions' adapt
 the old version, so they would pass whatever the new one breaks. `beacon check --definitions` runs each listed definition's state adapter and run adapter
 once and checks what they print (a run adapter only reads, so that's safe), writing
 nothing; it exits 1 on any bad one, so a deploy that would break a report is refused
-there, before the new version goes live. Log the deploy event only when the version actually
+there, before the new version goes live. Each ok line shows what the adapter said
+(`ok books (status ok: balanced)`), and `--strict` refuses a `fail` or `unknown` too: a
+deploy whose staged copy already says it's down, or can't look, shouldn't go live. Log the deploy event only when the version actually
 changed. `--actor-kind person|agent|unit --actor <name>` says who deployed, `--ref` and
 `--link "Changes=<url>"` what it points to, so a hub can show "deployed by …" next to what
 broke after it, and a feed of who changed what. Other changes to the box's setup (a key

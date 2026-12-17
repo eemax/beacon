@@ -17,7 +17,7 @@ import (
 
 const Supported = true
 
-var props = "Type,InvocationID,ActiveState,SubState,Result,ExecMainStartTimestamp,ExecMainExitTimestamp,ExecMainCode,ExecMainStatus,ActiveEnterTimestamp,NRestarts,MemoryCurrent,LoadState"
+var props = "Type,InvocationID,ActiveState,SubState,Result,ExecMainStartTimestamp,ExecMainExitTimestamp,ExecMainCode,ExecMainStatus,ActiveEnterTimestamp,InactiveExitTimestamp,InactiveEnterTimestamp,NRestarts,MemoryCurrent,LoadState"
 
 func Show(name string) (Unit, error) {
 	out, err := exec.Command("systemctl", "show", name, "-p", props, "--timestamp=unix").Output()
@@ -25,7 +25,6 @@ func Show(name string) (Unit, error) {
 		return Unit{}, fmt.Errorf("systemctl show %s: %w", name, err)
 	}
 	u := Unit{Name: name, Memory: -1}
-	loaded := true
 	for _, line := range strings.Split(string(out), "\n") {
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
@@ -52,6 +51,10 @@ func Show(name string) (Unit, error) {
 			u.SubState = v
 		case "ActiveEnterTimestamp":
 			u.ActiveSince = unix(v)
+		case "InactiveExitTimestamp":
+			u.InactiveExit = unix(v)
+		case "InactiveEnterTimestamp":
+			u.InactiveEnter = unix(v)
 		case "NRestarts":
 			u.Restarts, _ = strconv.Atoi(v)
 		case "MemoryCurrent":
@@ -60,11 +63,15 @@ func Show(name string) (Unit, error) {
 				u.Memory = int64(n)
 			}
 		case "LoadState":
-			loaded = v == "loaded"
+			u.LoadState = v
 		}
 	}
-	if !loaded {
-		return u, fmt.Errorf("%s: no such unit", name)
+	switch u.LoadState {
+	case "loaded", "":
+	case "not-found":
+		return u, fmt.Errorf("%s: %w", name, ErrNoUnit)
+	default: // masked, bad-setting, error
+		return u, fmt.Errorf("%s: %w (load state %s)", name, ErrNoUnit, u.LoadState)
 	}
 	return u, nil
 }

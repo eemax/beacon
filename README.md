@@ -47,8 +47,10 @@ systemd unit, naming the unit is all it takes:
 
 `beacon collect` (every minute) then logs **every invocation** of the unit as a run, with
 no change to the job: start and end, outcome (`success`, `failure`, `cancelled` when it
-was stopped), exit code, what started it (`timer`, `manual`, `boot`, `dependency`), and
-the journal's last lines when it failed. While it runs, the component shows the run in
+was stopped; a time limit, `TimeoutStartSec`, is a failure), exit code, what started it
+(`timer`, `manual`, `boot`, `dependency`), and the journal's last lines when it failed (an
+`ExecStartPre` that fails is a failed run too). A unit the definition names that systemd
+doesn't have (uninstalled, renamed, masked) is a failing `active` check, "no such unit". While it runs, the component shows the run in
 progress. The timers give the next run (`schedule.next_at`), so the hub sees a run that
 didn't happen (`schedule.grace` after it was due).
 
@@ -88,9 +90,14 @@ Every field is optional. Shapes are in SPEC.md. beacon checks what adapters prin
 **reporting**: when a state adapter fails, times out or prints an invalid document, the
 component keeps the adapter's **last good output** (kept beside beacon's state file, in
 `good/`) and gets `reporting: {error, since, last_good_at}`; its status is never `fail` on
-that account, and a hub reads it as "reporting broken", not as the app down. The first
-good output clears it. With no good output yet, the status is `unknown` and `last_good_at`
-is `null`. Runs, schedule, services and probes keep updating meanwhile. A failing or
+that account, and a hub reads it as "reporting broken", not as the app down (lookout: a
+suggestion, and a failure once it has lasted 2 h). The last good output stands in only
+until `last_good_at` + `expect_every`: after that, and with none yet, the status is
+`unknown` with none of the adapter's gauges, checks or summary, so an old reading is never
+served as current (`last_good_at` is `null` when it never worked). The first good output
+clears it. A definition that turns invalid (a typo in a deploy) keeps its component the
+same way, `unknown` with `reporting: "definition invalid: …"`, until the file is fixed or
+deleted: only a deleted definition removes its component (and its `good/` and `cache/`). Runs, schedule, services and probes keep updating meanwhile. A failing or
 invalid run adapter never costs the run (it's logged as systemd saw it, and the component
 warns until the adapter works again). A timer listed in the definition that isn't
 scheduled (stopped, disabled) is a warning too, since without it nothing can be missed
@@ -101,7 +108,9 @@ report): `beacon check --adapter FILE|-` checks a document an adapter printed, a
 `beacon check --definitions DIR [--only ID,...]` runs each definition's state adapter
 (checked as an adapter) and run adapter (its document merged into a made-up finished run
 and checked as a run) once, with `BEACON_COMPONENT` set and the collect timeout, and
-prints `ok <id>` or `BAD <id>: <why>` for each. It exits 1 when any is bad, an `--only`
+prints `ok <id>` or `BAD <id>: <why>` for each. The ok line shows what the state adapter
+said, `ok books (status fail: couldn't read the books)`: a valid document can still say the
+app is down. `--strict` makes a state adapter saying `fail` or `unknown` a `BAD` line. It exits 1 when any is bad, an `--only`
 id has no definition, or DIR can't be read or holds no definition (`BAD DIR: …`: a gate
 that checked nothing never passes); it needs no systemd and writes nothing.
 
@@ -149,8 +158,15 @@ output's tail as the error when it fails (the run's `unit` is the command's name
 arguments):
 
 ```bash
-beacon exec backup --trigger timer -- /usr/local/bin/backup.sh --full
+beacon exec backup --trigger timer --limit 2h -- /usr/local/bin/backup.sh --full
 ```
+
+`--limit D` is the job's time limit: past it, the job gets SIGTERM (SIGKILL 10 s later) and
+the run is a failure, "timed out after D", exit 124. Give a job its limit here rather than
+with `timeout(1)`. A SIGINT or SIGHUP to `beacon exec` (Ctrl-C, a closed terminal) logs the
+run `cancelled`; a SIGTERM (`timeout`, systemd's `TimeoutStartSec`, `systemctl stop`) logs a
+failure that says so: beacon can't tell a watchdog's from a stop, and a hung job read as
+cancelled would reach nobody.
 
 A definition for `backup` is optional (add one for a title, a schedule
 (`schedule.interval`) or adapters). A run whose process vanished is logged as failed.
@@ -260,7 +276,7 @@ logs in (the hub sees the box unreachable, its components as they last were).
 
 ```
 beacon collect [-v]                    update components and log new runs (every minute)
-beacon exec <component> [--trigger T] -- <command> [args]
+beacon exec <component> [--trigger T] [--limit D] -- <command> [args]
 beacon event deploy|config|change|note --title T [--component C] [--detail D]
              [--actor-kind person|agent|unit --actor NAME] [--link TITLE=URL]... [--ref TITLE=KIND:ID]...
 beacon run <component> --json FILE|-   log a finished run from a JSON document
@@ -269,7 +285,7 @@ beacon put <component> [flags]         write a component's state by hand (--clas
 beacon check --envelope|--served|--component|--adapter|--run|--definition FILE|-
                                        check a document of that kind (exit 0 valid, 1 invalid
                                        with the reason)
-beacon check --definitions DIR [--only ID,...]
+beacon check --definitions DIR [--only ID,...] [--strict]
                                        run each definition's adapters once and check them
 beacon serve                           serve state and log (read-only HTTP API)
 beacon log [--after N] [--limit N]     print log entries
@@ -299,7 +315,10 @@ Settings come from flags or the environment (`BEACON_DATA`, `BEACON_ETC`, `BEACO
   only beacon's own files: regular files, no symlinks. Every request but `/healthz` needs
   a token; the tokens file stores only SHA-256 hashes.
 - State and runs are status, not storage: never put secrets in them. A failed run's error
-  is the journal's last lines, so keep secrets out of your jobs' output.
+  is the journal's last lines, so keep secrets out of your jobs' output. As a net, beacon
+  masks what looks like one (URL passwords, `Bearer …`, `password=…`, `api_key=…`, well-known
+  key shapes, its own `bcn_` tokens) in output tails, journal lines and adapters' stderr
+  before it stores them (`internal/redact`).
 - Writing is local only (`collect`, `exec`, `event`, `run`, `put`). Adapters run as root,
   so only root can add definitions.
 

@@ -44,3 +44,23 @@ func TestEmptySeqRecovers(t *testing.T) {
 		t.Fatalf("an empty .seq stops the log for good: %v", err)
 	}
 }
+
+// A crash after the lines and before .seq leaves .seq behind the log: the next Append must
+// not reuse the seq already in the log. A missing .seq beside a log recovers the same way.
+func TestLaggingSeqNeverReuses(t *testing.T) {
+	l := Log{Path: filepath.Join(t.TempDir(), "log.jsonl")}
+	l.Append(auditRun("one"), auditRun("two"))
+	os.WriteFile(l.Path+".seq", []byte("2\n"), 0o644) // written before the second line's seq
+	seqs, err := l.Append(auditRun("three"))
+	if err != nil || seqs[0] != 3 {
+		t.Fatalf("after a lagging .seq: seqs %v, %v; want [3]", seqs, err)
+	}
+	os.Remove(l.Path + ".seq")
+	if seqs, err := l.Append(auditRun("four")); err != nil || seqs[0] != 4 {
+		t.Fatalf("after a lost .seq: seqs %v, %v; want [4]", seqs, err)
+	}
+	entries, _, last, _ := l.Read(0, 100)
+	if len(entries) != 4 || last != 4 {
+		t.Fatalf("%d entries, last %d", len(entries), last)
+	}
+}
