@@ -161,7 +161,8 @@ arguments):
 beacon exec backup --trigger timer --limit 2h -- /usr/local/bin/backup.sh --full
 ```
 
-`--limit D` is the job's time limit: past it, the job gets SIGTERM (SIGKILL 10 s later) and
+`--limit D` is the job's time limit: the job runs in its own process group, and past D all
+of it (a script and what it started) gets SIGTERM (SIGKILL 10 s later), and
 the run is a failure, "timed out after D", exit 124. Give a job its limit here rather than
 with `timeout(1)`. A SIGINT or SIGHUP to `beacon exec` (Ctrl-C, a closed terminal) logs the
 run `cancelled`; a SIGTERM (`timeout`, systemd's `TimeoutStartSec`, `systemctl stop`) logs a
