@@ -1,0 +1,46 @@
+package main
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/eemax/beacon/internal/logbook"
+	"github.com/eemax/beacon/internal/spec"
+)
+
+func lastRun(t *testing.T, dir string) spec.Run {
+	entries, _, _, err := logbook.Log{Path: filepath.Join(dir, "log.jsonl")}.Read(0, 100)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("log: %v (%d entries)", err, len(entries))
+	}
+	var r spec.Run
+	json.Unmarshal(entries[len(entries)-1], &r)
+	return r
+}
+
+// S5: a watchdog that stops a hung job (`timeout 1h beacon exec …`, a unit's
+// TimeoutStartSec) sends beacon exec SIGTERM: the run is logged cancelled, a suggestion,
+// though the job never did its work. collect calls the same thing in a unit a failure.
+func TestExecSIGTERMIsFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BEACON_DATA", dir)
+	t.Setenv("BEACON_ETC", dir)
+	// The job hangs; its watchdog (here the job itself, as $PPID is beacon exec) sends SIGTERM.
+	cmdExec([]string{"backup", "--", "sh", "-c", "kill -TERM $PPID; sleep 2"})
+	if r := lastRun(t, dir); r.Outcome == spec.Cancelled {
+		t.Fatalf("a hung job stopped by its watchdog is logged %q (exit %d): no failure reaches the owner", r.Outcome, *r.ExitCode)
+	}
+}
+
+// S2: a failed run's error is the command's output tail, served as is.
+func TestExecErrorRedacted(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BEACON_DATA", dir)
+	t.Setenv("BEACON_ETC", dir)
+	cmdExec([]string{"sync", "--", "sh", "-c", "echo 'connecting to postgres://app:hunter2pw@db/app' >&2; exit 1"})
+	if r := lastRun(t, dir); strings.Contains(r.Error, "hunter2pw") {
+		t.Fatalf("the served run's error holds the password: %q", r.Error)
+	}
+}
