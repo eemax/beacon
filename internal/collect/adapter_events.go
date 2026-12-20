@@ -29,6 +29,11 @@ var (
 
 func (a adapterKind) key(id string) string { return a.failure + ":" + id }
 
+func (a adapterKind) forget(s *statefile.State, id string) {
+	delete(s.AdapterFailures, a.key(id))
+	delete(s.AdapterNotes, a.key(id))
+}
+
 // observe runs under the state lock. Keep the transition and its stable event id
 // together until the log accepts it, even if the next observation is a recovery.
 func (a adapterKind) observe(s *statefile.State, id string, failed bool, at time.Time) {
@@ -36,17 +41,24 @@ func (a adapterKind) observe(s *statefile.State, id string, failed bool, at time
 	if s.AdapterFailures[key] == failed {
 		return
 	}
+	eventID := NewID()
 	code := a.recovery
 	if failed {
 		if s.AdapterFailures == nil {
 			s.AdapterFailures = map[string]bool{}
 		}
 		s.AdapterFailures[key] = true
+		if a != runReport {
+			if s.AdapterNotes == nil {
+				s.AdapterNotes = map[string]statefile.AdapterNote{}
+			}
+			s.AdapterNotes[key] = statefile.AdapterNote{ID: eventID}
+		}
 		code = a.failure
 	} else {
-		delete(s.AdapterFailures, key)
+		a.forget(s, id)
 	}
-	s.AdapterPending = append(s.AdapterPending, statefile.AdapterEdge{ID: NewID(), Component: id, Code: code, At: at})
+	s.AdapterPending = append(s.AdapterPending, statefile.AdapterEdge{ID: eventID, Component: id, Code: code, At: at})
 }
 
 // flushAdapters is called in a subsequent state update. A crash after Append
@@ -66,6 +78,13 @@ func flushAdapters(s *statefile.State, log logbook.Log) error {
 	}
 	if err := log.AppendEventsOnce(events); err != nil {
 		return err
+	}
+	for _, e := range events {
+		key := e.Detail + ":" + e.Component
+		if note, ok := s.AdapterNotes[key]; ok && note.ID == e.ID {
+			note.Seq = e.Seq
+			s.AdapterNotes[key] = note
+		}
 	}
 	s.AdapterPending = nil
 	return nil

@@ -314,6 +314,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	// starts (or they'd come back as exec-only components below) and their adapter's kept
 	// output (a definition added again starts clean). Only a deleted file removes one: an
 	// invalid one keeps it.
+	var definitionNotes map[string]statefile.AdapterNote
 	if err := statefile.Update(cfg.State, func(s *statefile.State) error {
 		for _, old := range s.Defined {
 			if defs[old] == nil && broken[old] == "" {
@@ -321,9 +322,9 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 				os.Remove(goodPath(cfg, old))
 				os.Remove(cachePath(cfg, old))
 				delete(s.LastStart, old)
-				delete(s.AdapterFailures, definitionAdapter.key(old))
-				delete(s.AdapterFailures, stateReport.key(old))
-				delete(s.AdapterFailures, runReport.key(old))
+				definitionAdapter.forget(s, old)
+				stateReport.forget(s, old)
+				runReport.forget(s, old)
 				delete(s.RunAdapter, old)
 				res.ok("%s: definition removed, component removed", old)
 			}
@@ -337,16 +338,21 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 			}
 			if d := defs[id]; d != nil && d.State == "" {
 				// Removing an adapter isn't evidence that it succeeded.
-				delete(s.AdapterFailures, stateReport.key(id))
+				stateReport.forget(s, id)
 			}
 		}
+		definitionNotes = s.AdapterNotes
 		return nil
 	}); err != nil {
 		res.fail("definition tracking: %v", err)
 	}
+	pending := pendingReports{}
 	for _, id := range slices.Sorted(maps.Keys(broken)) {
-		if err := brokenComponent(cfg, id, broken[id], now, res); err != nil {
+		c := brokenComponent(cfg, id, broken[id], now)
+		if err := pending.write(cfg, c, definitionNotes[definitionAdapter.key(id)], res); err != nil {
 			res.fail("%s: %v", id, err)
+		} else if c.Reporting.Since.Equal(now) {
+			res.ok("%s: definition invalid, component kept as reporting broken", id)
 		}
 	}
 
@@ -376,7 +382,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	}
 	ids := slices.Sorted(maps.Keys(all))
 	for _, id := range ids {
-		if err := component(ctx, cfg, all[id], timers, now, res); err != nil {
+		if err := component(ctx, cfg, all[id], timers, now, res, pending); err != nil {
 			res.fail("%s: %v", id, err)
 		}
 	}
@@ -385,6 +391,12 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	if err := statefile.Update(cfg.State, func(s *statefile.State) error {
 		if err := flushAdapters(s, log); err != nil {
 			res.fail("adapter events: %v", err)
+		}
+		// FinishRun may have drained some or all of the notes already.
+		for _, note := range s.AdapterNotes {
+			if c := pending[note.ID]; c != nil {
+				c.Reporting.Seq = note.Seq
+			}
 		}
 		for _, old := range s.Implicit {
 			if all[old] == nil {
@@ -410,10 +422,39 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	}); err != nil {
 		res.fail("collect bookkeeping: %v", err)
 	}
+	// A blocked log must not prevent the reporting failure itself being served.
+	for _, c := range pending {
+		if err := writeCollected(cfg, c, res); err != nil {
+			res.fail("%s: %v", c.ID, err)
+		}
+	}
 	return res, nil
 }
 
-func component(ctx context.Context, cfg Config, d *Definition, timers []systemd.Timer, now time.Time, res *Result) error {
+// Only defer components waiting for this collect's batch of adapter notes.
+// Use the outbox ID, not the time or the last sequence on the component.
+type pendingReports map[string]*spec.Component
+
+func (p pendingReports) write(cfg Config, c *spec.Component, note statefile.AdapterNote, res *Result) error {
+	if c.Reporting != nil {
+		if note.ID != "" && note.Seq == 0 {
+			p[note.ID] = c
+			return nil
+		}
+		c.Reporting.Seq = note.Seq
+	}
+	return writeCollected(cfg, c, res)
+}
+
+func writeCollected(cfg Config, c *spec.Component, res *Result) error {
+	if err := spec.WriteComponent(cfg.Components, c); err != nil {
+		return err
+	}
+	res.Updated = append(res.Updated, c.ID)
+	return nil
+}
+
+func component(ctx context.Context, cfg Config, d *Definition, timers []systemd.Timer, now time.Time, res *Result, pending pendingReports) error {
 	c := &spec.Component{ID: d.ID, Class: d.class(), Title: d.Title, Group: d.Group, Description: d.Description, UpdatedAt: now, ExpectEvery: d.ExpectEvery}
 	if c.ExpectEvery == "" {
 		c.ExpectEvery = "10m" // = expectEvery's default
@@ -542,12 +583,14 @@ func component(ctx context.Context, cfg Config, d *Definition, timers []systemd.
 	// Until fit, c.Gauges and c.Checks are beacon's own (services, units, probes, its note):
 	// the adapter's are kept apart, and get only the room beacon's own leave.
 	var adapter spec.Adapter
+	note := st.AdapterNotes[stateReport.key(d.ID)]
 	if d.State != "" {
 		so, rep := adapterState(ctx, cfg, d, now)
 		adapter = so
 		if st.AdapterFailures[stateReport.key(d.ID)] != (rep != nil) {
 			if err := statefile.Update(cfg.State, func(s *statefile.State) error {
 				stateReport.observe(s, d.ID, rep != nil, now)
+				note = s.AdapterNotes[stateReport.key(d.ID)]
 				return nil
 			}); err != nil {
 				res.fail("%s: state adapter tracking: %v", d.ID, err)
@@ -576,18 +619,14 @@ func component(ctx context.Context, cfg Config, d *Definition, timers []systemd.
 		c.Checks = append(c.Checks, spec.Check{Name: "beacon", Status: spec.Warn, Detail: truncate(strings.Join(notes, "; "), 500)})
 	}
 	fit(c, adapter.Gauges, adapter.Checks)
-	if err := spec.WriteComponent(cfg.Components, c); err != nil {
-		return err
-	}
-	res.Updated = append(res.Updated, d.ID)
-	return nil
+	return pending.write(cfg, c, note, res)
 }
 
-// brokenComponent writes the component of a definition that is there but invalid: what the
+// brokenComponent builds the component of a definition that is there but invalid: what the
 // last one said of it (id, class, title, group, description, expect_every) kept, unknown,
 // and reporting broken with why. last_good_at is when it was last properly collected (or its
 // adapter's, if that was failing already), so a hub's bound counts from the right time.
-func brokenComponent(cfg Config, id, why string, now time.Time, res *Result) error {
+func brokenComponent(cfg Config, id, why string, now time.Time) *spec.Component {
 	c := &spec.Component{ID: id, Class: spec.Service, UpdatedAt: now, ExpectEvery: "10m", Status: spec.Unknown,
 		Summary: "not watched: its definition is invalid"}
 	msg := truncate("definition invalid: "+oneLine(why), 500)
@@ -609,14 +648,7 @@ func brokenComponent(cfg Config, id, why string, now time.Time, res *Result) err
 		}
 	}
 	c.Reporting = rep
-	if err := spec.WriteComponent(cfg.Components, c); err != nil {
-		return err
-	}
-	if rep.Since.Equal(now) {
-		res.ok("%s: definition invalid, component kept as reporting broken", id)
-	}
-	res.Updated = append(res.Updated, id)
-	return nil
+	return c
 }
 
 func cachePath(cfg Config, id string) string {

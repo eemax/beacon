@@ -68,14 +68,18 @@ func TestAdapterEdgesIndependentAndPrivate(t *testing.T) {
 	define(t, cfg, "books", `echo PRIVATE-stderr >&2; exit 1`, nil)
 	define(t, cfg, "other", `echo '{"status":"fail","summary":"PRIVATE-app"}'`, nil)
 	step()
+	checkReportingSeq(t, cfg, "books", 1)
 	define(t, cfg, "books", `echo '{"PRIVATE-output":3}'`, nil)
 	step() // a changed diagnostic isn't a new failure
+	checkReportingSeq(t, cfg, "books", 1)
 	writeDef(t, cfg, "books", `{"id":"books","PRIVATE-field":true}`)
 	writeDef(t, cfg, "PRIVATE invalid name", `{}`)
 	step()
 	step()
+	checkReportingSeq(t, cfg, "books", 2)
 	define(t, cfg, "books", "exit 4", nil)
 	step() // valid definition; still failing state adapter
+	checkReportingSeq(t, cfg, "books", 1)
 	define(t, cfg, "books", `echo '{"status":"fail","summary":"PRIVATE-app"}'`, nil)
 	step()
 	step()
@@ -84,8 +88,78 @@ func TestAdapterEdgesIndependentAndPrivate(t *testing.T) {
 	}
 	define(t, cfg, "books", "exit 4", nil)
 	step()
+	checkReportingSeq(t, cfg, "books", 5)
 	checkEdges(t, cfg, "books:state_adapter_failed", "books:definition_invalid",
 		"books:definition_recovered", "books:state_adapter_recovered", "books:state_adapter_failed")
+}
+
+func checkReportingSeq(t *testing.T, cfg Config, id string, seq int64) *spec.Reporting {
+	t.Helper()
+	r := load(t, cfg, id).Reporting
+	if r == nil || r.Seq != seq {
+		t.Fatalf("%s reporting = %+v, want seq %d", id, r, seq)
+	}
+	return r
+}
+
+func TestReportingSeqOutagePredatesUpgrade(t *testing.T) {
+	cfg := config(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	since := now.Add(-3 * time.Hour)
+	// Before failure notes: state adapter's last-good file and a broken
+	// definition's component already carry the earlier failure times.
+	define(t, cfg, "books", "exit 1", nil)
+	writeGood(cfg, "books", lastGood{FailingSince: since})
+	writeDef(t, cfg, "other", `{"id":"other","bad":true}`)
+	if err := os.MkdirAll(cfg.Components, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := spec.WriteComponent(cfg.Components, &spec.Component{ID: "other", UpdatedAt: since,
+		Reporting: &spec.Reporting{Error: "definition invalid: bad", Since: since}}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		collectAt(t, cfg, now.Add(time.Duration(i)*time.Minute))
+		for _, edge := range checkEdges(t, cfg, "other:definition_invalid", "books:state_adapter_failed") {
+			rep := checkReportingSeq(t, cfg, edge.Component, edge.Seq)
+			if !rep.Since.Equal(since) || !edge.At.Equal(now) {
+				t.Fatalf("outage start and first note: %+v %+v", rep, edge)
+			}
+		}
+	}
+}
+
+func TestReportingSeqDelayedBatch(t *testing.T) {
+	cfg := config(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := os.Mkdir(cfg.Log+".lock", 0700); err != nil {
+		t.Fatal(err)
+	}
+	// An entire outage and the next failure are waiting to be written.
+	define(t, cfg, "books", "exit 1", nil)
+	collectAt(t, cfg, now)
+	checkReportingSeq(t, cfg, "books", 0)
+	define(t, cfg, "books", goodOut, nil)
+	collectAt(t, cfg, now.Add(time.Minute))
+	define(t, cfg, "books", "exit 2", nil)
+	collectAt(t, cfg, now.Add(2*time.Minute))
+	checkReportingSeq(t, cfg, "books", 0)
+	if err := os.Remove(cfg.Log + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	// A run, not collect, drains the outbox and adds its own failure note.
+	d := &Definition{ID: "books", Run: script(t, cfg.Definitions, "run", "exit 1")}
+	run := &spec.Run{Type: "run", ID: "one", Component: "books", StartedAt: now, EndedAt: now, Outcome: spec.Success}
+	if err := FinishRun(context.Background(), cfg, d, run); err != nil {
+		t.Fatal(err)
+	}
+	collectAt(t, cfg, now.Add(3*time.Minute))
+	events := checkEdges(t, cfg, "books:state_adapter_failed", "books:state_adapter_recovered",
+		"books:state_adapter_failed", "books:run_adapter_failed")
+	r := checkReportingSeq(t, cfg, "books", events[2].Seq)
+	if !r.Since.Equal(now.Add(2 * time.Minute)) {
+		t.Fatalf("delayed note changed since: %+v", r)
+	}
 }
 
 func TestRunEdgesDontDependOnCollectOrRunOutcome(t *testing.T) {

@@ -79,8 +79,12 @@ func TestAppendEventsOnceRetriesOnlyMissingSuffix(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
+		a.Seq, b.Seq = 0, 0 // reconstructed from the outbox after a crash
 		if err := l.AppendEventsOnce([]*spec.Event{a, b}); err != nil {
 			t.Fatal(err)
+		}
+		if a.Seq != 1 || b.Seq != 2 {
+			t.Fatalf("retry lost original sequences: %d, %d", a.Seq, b.Seq)
 		}
 	}
 	b.Title = "changed"

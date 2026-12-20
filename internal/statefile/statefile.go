@@ -34,6 +34,13 @@ type AdapterEdge struct {
 	At        time.Time `json:"at"`
 }
 
+// AdapterNote identifies an open reporting failure, including while its note
+// is still pending (Seq zero). A single outbox may span several outages.
+type AdapterNote struct {
+	ID  string `json:"id"`
+	Seq int64  `json:"seq,omitempty"`
+}
+
 type State struct {
 	BootID  string            `json:"boot_id,omitempty"`
 	Kernel  string            `json:"kernel,omitempty"`
@@ -46,11 +53,12 @@ type State struct {
 	PrunedAt  time.Time            `json:"pruned_at,omitempty"`
 	// The last run adapter failure per component, until its adapter works again (shown as a
 	// warning on the component: the run was logged without its stats).
-	RunAdapter      map[string]string  `json:"run_adapter,omitempty"`
-	AdapterFailures map[string]bool    `json:"adapter_failures,omitempty"` // failure code:component
-	AdapterPending  []AdapterEdge      `json:"adapter_pending,omitempty"`
-	Services        map[string]Service `json:"services,omitempty"` // service unit → last seen
-	Host            Host               `json:"host,omitzero"`
+	RunAdapter      map[string]string      `json:"run_adapter,omitempty"`
+	AdapterFailures map[string]bool        `json:"adapter_failures,omitempty"` // failure code:component
+	AdapterNotes    map[string]AdapterNote `json:"adapter_notes,omitempty"`    // same key; state and definition only
+	AdapterPending  []AdapterEdge          `json:"adapter_pending,omitempty"`
+	Services        map[string]Service     `json:"services,omitempty"` // service unit → last seen
+	Host            Host                   `json:"host,omitzero"`
 }
 
 // Host is what the host component's checks remember between collects.

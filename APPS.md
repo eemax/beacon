@@ -227,6 +227,10 @@ isn't a recovery. Pending notes survive a log write failure in beacon's own
 state and are retried by collect. These notes change no paging rules;
 `beacon check` still writes nothing.
 
+For a broken state adapter or definition, `reporting.seq` points to its
+failure note in the box's log once written. It can appear on a later collect.
+The note can be newer than `reporting.since` after an upgrade.
+
 ## Choosing the numbers
 
 Ask what a person would want to know the morning after, then pick at most a handful of

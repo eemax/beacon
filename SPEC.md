@@ -133,7 +133,8 @@ the exact time in the reader's time zone on hover).
 
 ```json
 "reporting": { "error": "state adapter failed: exit status 1: database is locked",
-               "since": "2026-10-22T10:41:00Z", "last_good_at": "2026-10-22T10:40:00Z" }
+               "since": "2026-10-22T10:41:00Z", "last_good_at": "2026-10-22T10:40:00Z",
+               "seq": 813 }
 ```
 
 | Field | Required | Meaning |
@@ -141,8 +142,15 @@ the exact time in the reader's time zone on hover).
 | `error` | yes | why, 1-500 |
 | `since` | yes | when it first failed, this time |
 | `last_good_at` | yes | when the adapter last printed a valid document, or `null` if it never has |
+| `seq` | no | positive integer: this box's log sequence of the failure note for this component's current reporting error (`state_adapter_failed` or `definition_invalid`) |
 
-It is present only while the component's state adapter fails (an error, a timeout, a
+The note's `at` can be later than `since`, e.g. when beacon first logs an outage
+already in progress at upgrade. Use `since` for duration and `seq` for the link,
+never a run adapter's sequence or a timestamp match. Older components and those
+whose note is still pending can omit `seq`. A later collect can supply it for
+the same outage; the hub may also read the matching note after the component.
+
+`reporting` is present only while the component's state adapter fails (an error, a timeout, a
 non-zero exit) or prints an invalid document, or while its definition is invalid, and gone
 at the next valid one. Meanwhile beacon's own parts stay current: the runs, `schedule`,
 `running`, the services' and the probes' gauges and checks.
@@ -484,7 +492,7 @@ events or certify continuous coverage. A never-seen source is unknown.
 All times are RFC3339 UTC strings with milliseconds. Event JSON is exactly
 `{v:1,id,ts,machine,src,component,kind,outcome,code,ref:{stream,line}}`
 plus optional string fields run, intent, session, incident, agent, actor, cause,
-slot and reset. Stream is a stable public alias, line a positive integer.
+slot, reset, monitor and supersedes. Stream is a stable public alias, line a positive integer.
 Identifiers are restricted to ASCII letters, digits and . _ - : @ (up to 160
 characters, 64 for component/src/code). id is opaque and globally unique.
 Machines are mini, macbook, ysera, cloudflare. Actor is a recorded role from
@@ -493,7 +501,7 @@ Kinds are run, change, miss, page, edit, check, start, pause, resume, tool, land
 adapter, deploy, drift, config, restart, prompt, compact, subagent, session, end,
 decision, recovery, event. Outcomes are ok, stopped, missed, sent, restored,
 recovered, started, paused, resumed, landed, warning, failed, deployed, unknown,
-cancelled. Codes are producer constants (lowercase identifiers only).
+cancelled, dispatched, running, held and skipped. Codes are producer constants (lowercase identifiers only).
 Lookout incident ids retain the condition key and opened_at. A hub page
 points at a specific observed failure, never at a nearest neighbour guessed
 from its timestamp. A missing edge remains unknown.
@@ -502,7 +510,7 @@ A producer returns its safe observations together with the schedules it owns.
 A job is `{id,machine,component,src,owner,cadence,tz,next,estimated,last,failure,state}`.
 id is machine.component or a stable variant for parallel schedules. next is
 nullable, last and failure are nullable Activity events, state is late, failed,
-ok, never or unknown. A known late job retains its expected slot on failure.
+ok, never, dispatched, running, held, skipped or unknown. A known late job retains its expected slot on failure.
 Owner and cadence are safe public labels, never user-entered reminder text.
 Coverage entries are `{machine,src,from,through,holes:[{from,until,reason}]}`.
 Gaps flatten this into `{machine,src,from,until,reason}` for the requested span.
@@ -532,7 +540,7 @@ and never reads through a write credential. Beacon serve is unchanged.
   These sources keep their own native records. The journal writes the
   public envelopes and per-source checkpoints in one local transaction.
   A clock observation is a direct Activity/1 write with a local receipt
-  number. Schedules remain owned by launchd, sched, ccmd and the conductor.
+  number. Schedules remain owned by launchd, systemd, ccmd and the conductor.
 - On Cloudflare the hub projects deploys, condition observations, sends,
   edits, closes and accepts. A ref line here is the source table's row id.
   Incident ids alone may include a slash between the source and component
@@ -545,3 +553,30 @@ and never reads through a write credential. Beacon serve is unchanged.
   carries the inventory and coverage. No report advances past a lost page.
   Expiry uses occurrence time, including on replays. An old generation
   never replaces the current generation automatically.
+
+### Evidence and replay
+
+A durable clock invocation uses one opaque run id across its start, dispatch
+and result. Dispatched means handed to the worker. It is never evidence that
+work finished. Outcomes and job states also admit dispatched, running, held
+and skipped. A hold belongs to a slot. A receipt stream has a durable position
+committed with the facts. A lost cursor or missing result is unknown. Inventory
+and the last forecast cannot certify history. A missed slot is a single clock
+fact. A Lookout condition about it is a check which can point to that fact
+by explicit machine, clock, job and slot. A systemd miss can carry monitor,
+the single Beacon component id explicitly bound to the timer. Ambiguous
+matches cannot supply a cause. A suggestion has no incident id.
+A pending close is not recovery. Only positive evidence establishes recovery.
+
+A cursor includes a fingerprint of the clipped coverage as well as the
+append ceiling. A changed fingerprint invalidates it with conflict. The hub's
+summary=1 response provides counts and notable rows together and a snapshot
+for opening the full window. Invalidated reads restart from the first page.
+The reporter stays in src. For a deployment component identifies the
+validated app that changed, even if its owner also deployed another app.
+
+Telemetry corrections alone can include supersedes, the preceding immutable
+event id for the same native identity and machine. Retain each version for
+id reads. Lists, filters and counts select only the version current at the
+snapshot ceiling. Retain the replacement link until the older occurrence
+expires even when the corrected event moves earlier. An identity cannot fork.

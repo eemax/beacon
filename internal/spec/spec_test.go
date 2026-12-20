@@ -14,6 +14,30 @@ import (
 
 var t0 = time.Date(2026, 10, 22, 1, 0, 0, 0, time.UTC)
 
+func TestReportingSeq(t *testing.T) {
+	const doc = `{"id":"books","class":"service","updated_at":"2026-10-22T01:00:00Z",
+		"reporting":{"error":"failed","since":"2026-10-22T00:30:00Z","last_good_at":null%s}}`
+	for _, extra := range []string{"", `,"seq":42`} {
+		raw := []byte(fmt.Sprintf(doc, extra))
+		c, err := ParseComponent(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(c.Reporting)
+		if err != nil || strings.Contains(string(data), `"seq":42`) != (extra != "") || strings.Contains(string(data), `"seq":0`) {
+			t.Fatalf("reporting: %s, %v", data, err)
+		}
+		if _, err := ParseProducerComponent(raw); err == nil {
+			t.Fatal("producer was allowed to set reporting")
+		}
+	}
+	for _, extra := range []string{`,"seq":0`, `,"seq":-1`, `,"seq":null`, `,"seq":1.5`, `,"seq":"42"`, `,"sequence":42`} {
+		if _, err := ParseComponent([]byte(fmt.Sprintf(doc, extra))); err == nil {
+			t.Errorf("accepted %s", extra)
+		}
+	}
+}
+
 func TestComponentValidation(t *testing.T) {
 	c := &Component{ID: "centric-fetch", Class: Service, UpdatedAt: t0, ExpectEvery: "10m",
 		Gauges: []Metric{{Key: "records", Value: 1, Labels: Labels{"endpoint": "styles"}}, {Key: "records", Value: 2, Labels: Labels{"endpoint": "boms"}}},

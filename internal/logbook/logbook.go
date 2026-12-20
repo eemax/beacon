@@ -128,7 +128,8 @@ func (l Log) Append(entries ...Entry) ([]int64, error) {
 	return l.appendLocked(entries)
 }
 
-// AppendEventsOnce drains a durable batch of generated events. Only this path
+// AppendEventsOnce drains a durable batch of generated events, setting Seq
+// even for events already written before a retry. Only this path
 // checks the retained ids: ordinary runs and notes still append in constant time.
 func (l Log) AppendEventsOnce(events []*spec.Event) error {
 	wanted := make(map[string]spec.Event, len(events))
@@ -150,20 +151,24 @@ func (l Log) AppendEventsOnce(events []*spec.Event) error {
 	}
 	defer unlock()
 	var mismatch bool
+	seqs := make(map[string]int64, len(events))
 	if err := l.scan(func(h head, line []byte) bool {
 		if h.Type == "event" {
 			var e spec.Event
 			if json.Unmarshal(line, &e) == nil {
 				e.Seq = 0
-				if pending, ok := wanted[e.ID]; ok && !reflect.DeepEqual(pending, e) {
-					mismatch = true
-					return false
+				if pending, ok := wanted[e.ID]; ok {
+					if !reflect.DeepEqual(pending, e) {
+						mismatch = true
+						return false
+					}
+					seqs[e.ID] = h.Seq
+					delete(wanted, e.ID)
 				}
-				delete(wanted, e.ID)
 			}
 		}
 		return len(wanted) > 0
-	}); err != nil || len(wanted) == 0 {
+	}); err != nil {
 		return err
 	}
 	if mismatch {
@@ -176,8 +181,19 @@ func (l Log) AppendEventsOnce(events []*spec.Event) error {
 			delete(wanted, e.ID)
 		}
 	}
-	_, err = l.appendLocked(entries)
-	return err
+	if len(entries) > 0 {
+		if _, err := l.appendLocked(entries); err != nil {
+			return err
+		}
+	}
+	for _, e := range events {
+		if seq, ok := seqs[e.ID]; ok {
+			e.Seq = seq
+		} else {
+			seqs[e.ID] = e.Seq // repeated id in the same batch
+		}
+	}
+	return nil
 }
 
 func (l Log) appendLocked(entries []Entry) ([]int64, error) {

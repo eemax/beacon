@@ -105,16 +105,17 @@ type Reporting struct {
 	Error      string     `json:"error"`
 	Since      time.Time  `json:"since"`
 	LastGoodAt *time.Time `json:"last_good_at"`
+	Seq        int64      `json:"seq,omitempty"` // failure note on this box, once logged
 }
 
-// UnmarshalJSON insists on all three fields (last_good_at may be null, not missing).
+// UnmarshalJSON insists on the three required fields (last_good_at may be null, not missing).
 func (r *Reporting) UnmarshalJSON(data []byte) error {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	for k := range raw {
-		if k != "error" && k != "since" && k != "last_good_at" {
+		if k != "error" && k != "since" && k != "last_good_at" && k != "seq" {
 			return fmt.Errorf("reporting: unknown field %q", k)
 		}
 	}
@@ -122,7 +123,15 @@ func (r *Reporting) UnmarshalJSON(data []byte) error {
 		return errors.New("reporting.last_good_at: required (null when it was never good)")
 	}
 	type plain Reporting
-	return json.Unmarshal(data, (*plain)(r))
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if _, ok := raw["seq"]; ok && decoded.Seq <= 0 {
+		return errors.New("reporting.seq: must be a positive integer")
+	}
+	*r = Reporting(decoded)
+	return nil
 }
 
 // Component is the state of one thing on the box (SPEC.md → Component).
@@ -464,6 +473,9 @@ func (c *Component) validate(served bool) error {
 			p.long("reporting.error", r.Error, 500)
 			if r.Since.IsZero() {
 				p.add("reporting.since: required")
+			}
+			if r.Seq < 0 {
+				p.add("reporting.seq: must be a positive integer")
 			}
 		}
 	}
