@@ -410,3 +410,138 @@ Schema 3 since beacon v3.0.0: classes, items, `reporting`, the document kinds an
 `beacon check`, under `/v3/state` and `/v3/log`. It replaced schema 2 (`/v2/state`,
 `/v2/log`) outright: no hub reads 2, and beacon v3 serves only `/v3`. Schema 2 replaced v1
 (`/v1/feeds`, feed documents) in beacon v2.0.0.
+
+## Activity v1 · the journal
+
+This is independent of the v3 state feed. The existing
+runs, events, schedules and telemetry remain readable. No new writer in the middle.
+Logically each machine owns a complete local journal. A producer's durable native
+record remains authoritative. Adopt an existing write or project it once by stable
+identity, including old history. Retain local journal segments independently of
+the bounded poll feed. The hub is a rebuildable index. Never expand what serve
+may open.
+
+One UTF-8 JSON object per line, one event per id, below 4 KiB. Same envelope as
+hindsight.telemetry/1. A tool keeps its native identity across hook and backfill.
+The public projection is a strict subset plus operational fields.
+
+| Field | Meaning |
+|---|---|
+| v, id | 1 and a globally stable event id, derived from the original machine, producer, stream generation and native record identity. Never the receive time or a relay's sequence. |
+| ts, machine, src | UTC RFC 3339 milliseconds when it happened, original box, original reporter. |
+| component, kind, outcome, code | Stable subject, event kind, result and producer reason code. Readers localise codes. No free text. |
+| ref | Native stream alias and positive line number within an immutable generation. No path or contents. |
+| cause | Optional event id for direct evidence. A nearby timestamp is never a cause. Return broken links as missing. |
+| run, intent, session, incident, agent | Optional opaque references to the work, diagnosis or narrative. The same ids work as filters. |
+| slot, reset | Optional due time or pool reset as UTC instants. A miss is a fact about one due slot. A later success does not erase it. |
+
+An adapter projects only validated identifiers, enumerated codes, bounded numbers
+and times, masks before writing and rejects unknown payload fields. Never include
+commands, arguments, prompts, mail, paths, raw errors, secrets or arbitrary verdict
+text. Rejects leave a safe gap reason. Private records stay at source.
+
+Each append stream has a generation and contiguous sequence, independent of ts.
+Readers acknowledge only durable contiguous prefixes. A repeated identical id
+is a no-op. A different payload under the same id is a conflict, never an
+overwrite. Interrupted tail writes wait. Recover by replay from the source, never
+by discarding through the last timestamp. Expose coverage separately per source
+(from, through, holes and reason), clipped to the requested half-open interval.
+Through comes from an explicit producer checkpoint, never the newest event.
+Unknown prefixes, missing sources and unrecoverable spans stay visible even on
+an empty answer. An inactive laptop is incomplete without becoming a failure.
+
+A read returns items sorted by (ts,id), next, more, coverage and gaps. Pagination
+pins a snapshot. A trace follows ids across boxes and beyond the selected window
+with missing edges explicit. Local and combined reads use exactly the same fields.
+Schedules name the owner, original clock, zone, cadence, next (exact, estimate or
+unknown), last observed result, last failure and outstanding late or failed slot.
+Activity summaries group by subject and explicit incident or run, retain counts
+and drill back to these same records. Summary folding never drops a journal entry.
+
+### Ownership and retention
+
+The telemetry/1 envelope fields shared on both sides are v, id, ts, machine,
+src and kind. Private local extensions never cross the projection. Preserve
+telemetry identity through merge before mapping it to the journal id. Never
+derive an actor from the collector, credentials or temporal proximity. Where
+the source explicitly records one, actor is an optional enumerated role.
+A trace returns items only by cause edges. Separately return nearby changes
+(land, deploy, config, restart and other recorded changes) within five minutes
+either side of the chain, with that search's own bounds and gaps. Exclude
+the chain itself. An incomplete neighbourhood cannot invalidate a known edge.
+
+Rolling budgets at the checkpoint clock are 30 days of journal and
+local index on each machine, 30 days of detail in the hub, 180 days of daily
+counts by machine, component and outcome in the hub. Expire immutable segments
+only after their summary is durable or an unrecoverable gap is recorded. No
+deletion from the original producer records. An interval wholly before detail
+retention is gone (410, CLI not_found with exit 3 and the earliest instant).
+A straddling read includes a gone gap. Summaries cannot restore individual
+events or certify continuous coverage. A never-seen source is unknown.
+
+### Activity/1 contract
+
+All times are RFC3339 UTC strings with milliseconds. Event JSON is exactly
+`{v:1,id,ts,machine,src,component,kind,outcome,code,ref:{stream,line}}`
+plus optional string fields run, intent, session, incident, agent, actor, cause,
+slot and reset. Stream is a stable public alias, line a positive integer.
+Identifiers are restricted to ASCII letters, digits and . _ - : @ (up to 160
+characters, 64 for component/src/code). id is opaque and globally unique.
+Machines are mini, macbook, ysera, cloudflare. Actor is a recorded role from
+max, operator, agent, conductor, harness, mind, session, ccmd, system, lookout.
+Kinds are run, change, miss, page, edit, check, start, pause, resume, tool, land,
+adapter, deploy, drift, config, restart, prompt, compact, subagent, session, end,
+decision, recovery, event. Outcomes are ok, stopped, missed, sent, restored,
+recovered, started, paused, resumed, landed, warning, failed, deployed, unknown,
+cancelled. Codes are producer constants (lowercase identifiers only).
+Lookout incident ids retain the condition key and opened_at. A hub page
+points at a specific observed failure, never at a nearest neighbour guessed
+from its timestamp. A missing edge remains unknown.
+
+A producer returns its safe observations together with the schedules it owns.
+A job is `{id,machine,component,src,owner,cadence,tz,next,estimated,last,failure,state}`.
+id is machine.component or a stable variant for parallel schedules. next is
+nullable, last and failure are nullable Activity events, state is late, failed,
+ok, never or unknown. A known late job retains its expected slot on failure.
+Owner and cadence are safe public labels, never user-entered reminder text.
+Coverage entries are `{machine,src,from,through,holes:[{from,until,reason}]}`.
+Gaps flatten this into `{machine,src,from,until,reason}` for the requested span.
+
+Lookout exposes GET /api/v1/activity and /api/v1/schedule on both read doors.
+Lists return {since,until,items,complete,coverage,gaps,next,more}. Event list
+parameters are since, until, around, within, box, src, component, run, intent,
+incident, agent, actor, session, kind, outcome, cursor, limit and all=1. A
+single id= returns its event, trace= returns a list plus missing ids and a
+separate nearby list. Schedule takes box and component. The CLI mirrors these
+as lookout event list|get|trace and lookout schedule list, all with --json
+and --local. The hub ingest door is separate, scoped to a single machine,
+and never reads through a write credential. Beacon serve is unchanged.
+
+### Installed producers and projection rules
+
+- The two Macs and ysera project Beacon schema 3 runs and events into
+  Activity/1. A ref line in this stream is the Beacon sequence. A change in
+  a component's local health is a state observation with the update instant
+  in milliseconds as its receipt. Check codes come from a fixed dictionary.
+  State, definition and run adapter failure and recovery edges are ordinary
+  v3 note events with constant title and detail pairs (APPS.md). Pair only
+  within a particular adapter on one component.
+- On a Mac the journal adopts author, conductor, dreaming, hindsight
+  (record and telemetry/1), ccmd (log, ledger and dispatch receipts) and
+  portal (gate, test receipts, worktree warnings and report snapshot).
+  These sources keep their own native records. The journal writes the
+  public envelopes and per-source checkpoints in one local transaction.
+  A clock observation is a direct Activity/1 write with a local receipt
+  number. Schedules remain owned by launchd, sched, ccmd and the conductor.
+- On Cloudflare the hub projects deploys, condition observations, sends,
+  edits, closes and accepts. A ref line here is the source table's row id.
+  Incident ids alone may include a slash between the source and component
+  in a Lookout condition key. A mutable upstream condition is sampled at
+  open and at page time. Recovery never rewrites that evidence.
+- The transport sends an ordered array of envelopes (one compact JSON
+  value per journal row). A batch names machine, generation, after, seq,
+  stamp, events, jobs and sources. A sender retries the identical pending
+  page until acknowledged, including after a restart. Only the final page
+  carries the inventory and coverage. No report advances past a lost page.
+  Expiry uses occurrence time, including on replays. An old generation
+  never replaces the current generation automatically.

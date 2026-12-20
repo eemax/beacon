@@ -314,19 +314,36 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	// starts (or they'd come back as exec-only components below) and their adapter's kept
 	// output (a definition added again starts clean). Only a deleted file removes one: an
 	// invalid one keeps it.
-	statefile.Update(cfg.State, func(s *statefile.State) error {
+	if err := statefile.Update(cfg.State, func(s *statefile.State) error {
 		for _, old := range s.Defined {
 			if defs[old] == nil && broken[old] == "" {
 				os.Remove(filepath.Join(cfg.Components, old+".json"))
 				os.Remove(goodPath(cfg, old))
 				os.Remove(cachePath(cfg, old))
 				delete(s.LastStart, old)
+				delete(s.AdapterFailures, definitionAdapter.key(old))
+				delete(s.AdapterFailures, stateReport.key(old))
+				delete(s.AdapterFailures, runReport.key(old))
+				delete(s.RunAdapter, old)
 				res.ok("%s: definition removed, component removed", old)
 			}
 		}
 		s.Defined = slices.Sorted(slices.Values(append(slices.Collect(maps.Keys(broken)), defined...))) // apart: broken ids aren't in defs
+		for _, id := range s.Defined {
+			definitionAdapter.observe(s, id, broken[id] != "", now)
+			// A warning from before this version may still be on the component.
+			if s.RunAdapter[id] != "" {
+				runReport.observe(s, id, true, now)
+			}
+			if d := defs[id]; d != nil && d.State == "" {
+				// Removing an adapter isn't evidence that it succeeded.
+				delete(s.AdapterFailures, stateReport.key(id))
+			}
+		}
 		return nil
-	})
+	}); err != nil {
+		res.fail("definition tracking: %v", err)
+	}
 	for _, id := range slices.Sorted(maps.Keys(broken)) {
 		if err := brokenComponent(cfg, id, broken[id], now, res); err != nil {
 			res.fail("%s: %v", id, err)
@@ -365,7 +382,10 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	}
 
 	// Exec-only components that haven't run for 90 days go, and the log is pruned hourly.
-	statefile.Update(cfg.State, func(s *statefile.State) error {
+	if err := statefile.Update(cfg.State, func(s *statefile.State) error {
+		if err := flushAdapters(s, log); err != nil {
+			res.fail("adapter events: %v", err)
+		}
 		for _, old := range s.Implicit {
 			if all[old] == nil {
 				os.Remove(filepath.Join(cfg.Components, old+".json"))
@@ -387,7 +407,9 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 			s.PrunedAt = now
 		}
 		return nil
-	})
+	}); err != nil {
+		res.fail("collect bookkeeping: %v", err)
+	}
 	return res, nil
 }
 
@@ -523,6 +545,14 @@ func component(ctx context.Context, cfg Config, d *Definition, timers []systemd.
 	if d.State != "" {
 		so, rep := adapterState(ctx, cfg, d, now)
 		adapter = so
+		if st.AdapterFailures[stateReport.key(d.ID)] != (rep != nil) {
+			if err := statefile.Update(cfg.State, func(s *statefile.State) error {
+				stateReport.observe(s, d.ID, rep != nil, now)
+				return nil
+			}); err != nil {
+				res.fail("%s: state adapter tracking: %v", d.ID, err)
+			}
+		}
 		c.Status, c.Summary, c.Links, c.Items, c.Reporting = so.Status, so.Summary, so.Links, so.Items, rep
 	}
 	// Probes: rows of their own (probe=…).
@@ -583,7 +613,7 @@ func brokenComponent(cfg Config, id, why string, now time.Time, res *Result) err
 		return err
 	}
 	if rep.Since.Equal(now) {
-		res.ok("%s: definition invalid, component kept as reporting broken: %s", id, why)
+		res.ok("%s: definition invalid, component kept as reporting broken", id)
 	}
 	res.Updated = append(res.Updated, id)
 	return nil
@@ -929,8 +959,9 @@ func runFromUnit(d *Definition, u systemd.Unit, timers []systemd.Timer) *spec.Ru
 
 // FinishRun adds the run adapter's stats to a finished run and logs it.
 func FinishRun(ctx context.Context, cfg Config, d *Definition, run *spec.Run) error {
-	adapterErr := "-" // "-": no adapter ran, keep what's recorded
-	if d != nil && d.Run != "" {
+	var adapterErr string
+	ranAdapter := d != nil && d.Run != ""
+	if ranAdapter {
 		exit := ""
 		if run.ExitCode != nil {
 			exit = strconv.Itoa(*run.ExitCode)
@@ -948,30 +979,40 @@ func FinishRun(ctx context.Context, cfg Config, d *Definition, run *spec.Run) er
 				*run = merged
 			}
 		}
-		adapterErr = ""
 		if err != nil {
 			adapterErr = truncate(oneLine(err.Error()), 300)
-			fmt.Fprintf(os.Stderr, "%s: run adapter: %s\n", run.Component, adapterErr)
 		}
 	}
 	// What a command printed is served: its secrets are masked first (exec's output tail, a
 	// unit's journal, a run adapter's error).
 	run.Error, run.Summary = redact.String(run.Error), redact.String(run.Summary)
-	if _, err := (logbook.Log{Path: cfg.Log}).Append(run); err != nil {
-		return err
+	log := logbook.Log{Path: cfg.Log}
+	_, runErr := log.Append(run)
+	if runErr != nil && (!ranAdapter || !spec.ValidName(run.Component)) {
+		return runErr
 	}
-	return statefile.Update(cfg.State, func(s *statefile.State) error {
-		delete(s.Running, run.ID)
-		if adapterErr != "-" {
-			if s.RunAdapter == nil {
-				s.RunAdapter = map[string]string{}
-			}
+	var pending bool
+	err := statefile.Update(cfg.State, func(s *statefile.State) error {
+		if ranAdapter {
+			now := cfg.Now().UTC().Truncate(time.Second)
+			runReport.observe(s, run.Component, adapterErr != "", now)
+			pending = len(s.AdapterPending) > 0
 			if adapterErr == "" {
 				delete(s.RunAdapter, run.Component)
-			} else {
+			} else if runErr == nil {
+				if s.RunAdapter == nil {
+					s.RunAdapter = map[string]string{}
+				}
+				if s.RunAdapter[run.Component] == "" {
+					fmt.Fprintf(os.Stderr, "%s: run adapter failed; run logged without its stats\n", run.Component)
+				}
 				s.RunAdapter[run.Component] = adapterErr
 			}
 		}
+		if runErr != nil {
+			return nil // keep the run marker and bookkeeping for a retry
+		}
+		delete(s.Running, run.ID)
 		if s.LastStart == nil {
 			s.LastStart = map[string]time.Time{}
 		}
@@ -980,6 +1021,18 @@ func FinishRun(ctx context.Context, cfg Config, d *Definition, run *spec.Run) er
 		}
 		return nil
 	})
+	if err != nil || runErr != nil {
+		return errors.Join(err, runErr)
+	}
+	if pending {
+		// An event retry belongs to collect, not to a replay of a logged run.
+		if err := statefile.Update(cfg.State, func(s *statefile.State) error {
+			return flushAdapters(s, log)
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, "beacon: adapter events pending; collect will retry")
+		}
+	}
+	return nil
 }
 
 // mergeRunAdapter adds a run adapter's document ({summary, stats, artifacts, error}) to

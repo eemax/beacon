@@ -70,3 +70,25 @@ func TestConcurrentAppendsAndTornLines(t *testing.T) {
 		seen[h.Seq] = true
 	}
 }
+
+func TestAppendEventsOnceRetriesOnlyMissingSuffix(t *testing.T) {
+	l := Log{Path: filepath.Join(t.TempDir(), "log.jsonl")}
+	now := time.Now().UTC()
+	a, b := event(now), event(now.Add(time.Second))
+	if _, err := l.Append(a); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := l.AppendEventsOnce([]*spec.Event{a, b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.Title = "changed"
+	if err := l.AppendEventsOnce([]*spec.Event{b}); err == nil {
+		t.Fatal("different content under an existing id was acknowledged")
+	}
+	entries, _, last, err := l.Read(0, 100)
+	if err != nil || last != 2 || len(entries) != 2 {
+		t.Fatalf("after retry: %s, seq %d, err %v", entries, last, err)
+	}
+}

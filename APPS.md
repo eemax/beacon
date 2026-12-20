@@ -208,6 +208,25 @@ below keeps even that rare.
 The same holds for a run adapter: a bad one never costs the run, which is logged as
 systemd saw it, with a warning until the adapter works again.
 
+Look in beacon's `log.jsonl` for the history. For each component beacon writes a
+schema 3 `event` of kind `note` when reporting breaks and another when it works
+again. The title and `detail` code are fixed; no command, output or diagnostic
+is copied into the event.
+
+| What happened | Failure title / code | Recovery title / code |
+|---|---|---|
+| Invalid definition with a valid component filename | Definition invalid / `definition_invalid` | Definition recovered / `definition_recovered` |
+| State adapter error, timeout or invalid output | State adapter failed / `state_adapter_failed` | State adapter recovered / `state_adapter_recovered` |
+| Run adapter error, timeout or invalid output | Run adapter failed / `run_adapter_failed` | Run adapter recovered / `run_adapter_recovered` |
+
+These are independent. A fixed definition needn't mean its adapter works.
+Repeated failures (including cached ones) don't add notes. A valid report
+saying the **app** failed is still a working adapter. A run adapter recovers
+only on a run where it works, not on the next collect. Deleting a definition
+isn't a recovery. Pending notes survive a log write failure in beacon's own
+state and are retried by collect. These notes change no paging rules;
+`beacon check` still writes nothing.
+
 ## Choosing the numbers
 
 Ask what a person would want to know the morning after, then pick at most a handful of

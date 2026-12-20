@@ -26,6 +26,14 @@ type Service struct {
 	State      string `json:"state"`
 }
 
+// AdapterEdge is a pending log event, never the diagnostic or adapter output.
+type AdapterEdge struct {
+	ID        string    `json:"id"`
+	Component string    `json:"component"`
+	Code      string    `json:"code"`
+	At        time.Time `json:"at"`
+}
+
 type State struct {
 	BootID  string            `json:"boot_id,omitempty"`
 	Kernel  string            `json:"kernel,omitempty"`
@@ -38,9 +46,11 @@ type State struct {
 	PrunedAt  time.Time            `json:"pruned_at,omitempty"`
 	// The last run adapter failure per component, until its adapter works again (shown as a
 	// warning on the component: the run was logged without its stats).
-	RunAdapter map[string]string  `json:"run_adapter,omitempty"`
-	Services   map[string]Service `json:"services,omitempty"` // service unit → last seen
-	Host       Host               `json:"host,omitzero"`
+	RunAdapter      map[string]string  `json:"run_adapter,omitempty"`
+	AdapterFailures map[string]bool    `json:"adapter_failures,omitempty"` // failure code:component
+	AdapterPending  []AdapterEdge      `json:"adapter_pending,omitempty"`
+	Services        map[string]Service `json:"services,omitempty"` // service unit → last seen
+	Host            Host               `json:"host,omitzero"`
 }
 
 // Host is what the host component's checks remember between collects.

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -124,6 +125,62 @@ func (l Log) Append(entries ...Entry) ([]int64, error) {
 		return nil, err
 	}
 	defer unlock()
+	return l.appendLocked(entries)
+}
+
+// AppendEventsOnce drains a durable batch of generated events. Only this path
+// checks the retained ids: ordinary runs and notes still append in constant time.
+func (l Log) AppendEventsOnce(events []*spec.Event) error {
+	wanted := make(map[string]spec.Event, len(events))
+	conflict := errors.New("conflicting log event id")
+	for _, e := range events {
+		if err := e.Validate(); err != nil {
+			return err
+		}
+		copy := *e
+		copy.Seq = 0
+		if prev, ok := wanted[e.ID]; ok && !reflect.DeepEqual(prev, copy) {
+			return conflict
+		}
+		wanted[e.ID] = copy
+	}
+	unlock, err := l.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	var mismatch bool
+	if err := l.scan(func(h head, line []byte) bool {
+		if h.Type == "event" {
+			var e spec.Event
+			if json.Unmarshal(line, &e) == nil {
+				e.Seq = 0
+				if pending, ok := wanted[e.ID]; ok && !reflect.DeepEqual(pending, e) {
+					mismatch = true
+					return false
+				}
+				delete(wanted, e.ID)
+			}
+		}
+		return len(wanted) > 0
+	}); err != nil || len(wanted) == 0 {
+		return err
+	}
+	if mismatch {
+		return conflict
+	}
+	var entries []Entry
+	for _, e := range events {
+		if _, ok := wanted[e.ID]; ok {
+			entries = append(entries, e)
+			delete(wanted, e.ID)
+		}
+	}
+	_, err = l.appendLocked(entries)
+	return err
+}
+
+func (l Log) appendLocked(entries []Entry) ([]int64, error) {
 	next, err := l.nextSeq()
 	if err != nil {
 		return nil, err

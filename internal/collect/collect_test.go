@@ -98,7 +98,8 @@ func TestDefinitionsAndAdapters(t *testing.T) {
 		t.Fatalf("component = %+v (schedule %+v)", c, c.Schedule)
 	}
 	entries, _, _, _ := logbook.Log{Path: cfg.Log}.Read(0, 10)
-	if len(entries) != 1 || !strings.Contains(string(entries[0]), `"summary":"success: 5 new"`) {
+	if len(entries) != 3 || !strings.Contains(string(entries[0]), `"summary":"success: 5 new"`) ||
+		!strings.Contains(string(entries[1]), "definition_invalid") || !strings.Contains(string(entries[2]), "definition_invalid") {
 		t.Fatalf("log = %s", entries)
 	}
 	// A definition that's gone takes its component with it.
@@ -127,7 +128,8 @@ func TestBrokenStateAdapterAndVanishedExec(t *testing.T) {
 		t.Fatalf("component = %+v", c)
 	}
 	entries, _, _, _ := logbook.Log{Path: cfg.Log}.Read(0, 10)
-	if len(entries) != 1 || !strings.Contains(string(entries[0]), `"outcome":"failure"`) {
+	if len(entries) != 2 || !strings.Contains(string(entries[0]), `"outcome":"failure"`) ||
+		!strings.Contains(string(entries[1]), "state_adapter_failed") {
 		t.Fatalf("vanished exec not logged: %s", entries)
 	}
 	st, _ := statefile.Read(cfg.State)
@@ -183,7 +185,8 @@ func TestBadAdapterOutputNeverCostsTheRun(t *testing.T) {
 		t.Fatalf("run lost: %v", err)
 	}
 	entries, _, _, _ := logbook.Log{Path: cfg.Log}.Read(0, 10)
-	if len(entries) != 1 || strings.Contains(string(entries[0]), "Bad Key") {
+	if len(entries) != 2 || strings.Contains(string(entries[0]), "Bad Key") ||
+		!strings.Contains(string(entries[1]), "run_adapter_failed") || strings.Contains(string(entries[1]), "Bad Key") {
 		t.Fatalf("log = %s", entries)
 	}
 	if _, err := Run(context.Background(), cfg); err != nil {
@@ -477,6 +480,7 @@ func TestReportingHungAdapterIsKilledAndTheNextComponentGoesOn(t *testing.T) {
 	if n := load(t, cfg, "b-next"); n.Summary != "next" || n.Class != spec.Advisory || n.UpdatedAt.Before(start.Add(time.Minute)) {
 		t.Fatalf("next component: %+v", n)
 	}
+	checkEdges(t, cfg, "a-hang:state_adapter_failed")
 }
 
 func TestReportingStateEvery(t *testing.T) {
@@ -507,6 +511,7 @@ func TestReportingStateEvery(t *testing.T) {
 	if c.Reporting != nil || c.Summary != "cached good" {
 		t.Fatalf("cached good: %+v / %+v", c, c.Reporting)
 	}
+	checkEdges(t, cfg, "slow:state_adapter_failed", "slow:state_adapter_recovered")
 }
 
 func TestReportingCheckDefinitions(t *testing.T) {
