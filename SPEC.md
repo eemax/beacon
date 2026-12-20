@@ -580,3 +580,18 @@ event id for the same native identity and machine. Retain each version for
 id reads. Lists, filters and counts select only the version current at the
 snapshot ceiling. Retain the replacement link until the older occurrence
 expires even when the corrected event moves earlier. An identity cannot fork.
+
+### Expired corrections and large checkpoints
+
+A transport receipt in events may instead be `{"retire":"<prior telemetry id>"}`.
+This is a suppression marker for a correction whose own occurrence has aged
+out before its predecessor. It counts once in wire order. It carries no
+expired detail and may suppress only that sender's own telemetry. Receipt
+watermarks never decrease when details expire.
+
+An oversized tail may send a checkpoint in numbered parts. Each page carries
+an empty inventory and sources, plus `checkpoint` with an opaque id, zero-based
+part, final flag and a validated fragment with sources and jobs. Repeated
+source headers share identical bounds and partition their holes. The sender persists the next part and replays the identical
+pending page after lost acknowledgement. Only complete, validated assembly
+can replace inventory or advance coverage. Parts do not consume event sequence.
