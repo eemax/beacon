@@ -154,3 +154,62 @@ func TestLogServesActorAndLinks(t *testing.T) {
 		t.Fatalf("entries:\n got %s\nwant %s", body.Entries, want)
 	}
 }
+
+func TestDeskInStateOnly(t *testing.T) {
+	ts, tok, dir := setup(t)
+	comps := filepath.Join(dir, "components")
+	file := filepath.Join(comps, "desk.snapshot")
+	state := func(previous string) (map[string]json.RawMessage, string) {
+		t.Helper()
+		r := get(t, ts.URL+"/v3/state", tok, "If-None-Match", previous)
+		tag := r.Header.Get("ETag")
+		if r.StatusCode != 200 || tag == "" || tag == previous {
+			t.Fatalf("expected changed state, got %d %q", r.StatusCode, tag)
+		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := spec.ParseEnvelope(raw)
+		if err != nil || len(env.Invalid) != 1 || len(env.Components) != 1 {
+			t.Fatalf("base envelope changed: %s (%v)", raw, err)
+		}
+		return env.Desk, tag
+	}
+	desk, base := state("")
+	if desk != nil {
+		t.Fatal("unexpected desk before opt-in")
+	}
+	snapshot := `{"services":[],"timers":[],"disk":{"bytes":9007199254740993},"at":120,"extra":true,"ticks":[1],"next":2}`
+	if err := os.WriteFile(file, []byte(snapshot), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	desk, first := state(base)
+	if string(desk["disk"]) != `{"bytes":9007199254740993}` || string(desk["extra"]) != "true" ||
+		string(desk["ticks"]) != "[]" || string(desk["next"]) != "0" {
+		t.Fatalf("bad desk: %s", desk)
+	}
+	if _, err := os.Lstat(filepath.Join(comps, ".desk.ticks")); !os.IsNotExist(err) {
+		t.Fatal("serve created clock history")
+	}
+	if err := spec.RecordDeskTick(comps, 123, 180); err != nil {
+		t.Fatal(err)
+	}
+	desk, second := state(first)
+	if string(desk["ticks"]) != "[123]" || string(desk["next"]) != "180" {
+		t.Fatalf("bad clock: %s", desk)
+	}
+	if r := get(t, ts.URL+"/v3/state", tok, "If-None-Match", second); r.StatusCode != 304 {
+		t.Fatalf("unchanged: %d", r.StatusCode)
+	}
+	var log map[string]json.RawMessage
+	if err := json.NewDecoder(get(t, ts.URL+"/v3/log", tok).Body).Decode(&log); err != nil || log["desk"] != nil {
+		t.Fatalf("unexpected log: %s (%v)", log, err)
+	}
+	if err := os.WriteFile(file, []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if desk, tag := state(second); desk != nil || tag != base {
+		t.Fatal("malformed snapshot changed base state")
+	}
+}

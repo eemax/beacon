@@ -366,6 +366,26 @@ address). Every request except `/healthz` needs `Authorization: Bearer <token>`;
 | `log` | yes | `first_seq` and `last_seq`: the log's bounds (0 and 0 while it's empty) |
 | `components` | yes | served components, each id once |
 | `invalid` | yes | files beacon couldn't read as a component or definition: `file` and `error` |
+| `desk` | no | one deployment's aggregate telemetry and observed collect times (below) |
+
+**Desk (opt-in).** A local adapter publishes `components/desk.snapshot` by atomic
+replacement. It is one UTF-8 JSON object, at most 1 MiB (1,048,576 bytes), in a regular
+file, never a symlink. Only the deployment with this adapter opts in. Missing, unreadable,
+oversize or malformed snapshots simply omit `desk`; they do not become invalid components.
+The object contributes to the state ETag, never to `/v3/log`.
+
+The adapter owns the contents: typically `services` and `timers` (unit observations),
+`mail` (counts), `disk` (space by category), `host` (resource use) and `at` (sample time,
+Unix seconds). Only aggregates, never paths, personal data or payloads: beacon forwards
+these and any extension fields without filtering. Two keys are reserved and replaced by beacon:
+
+- `ticks`: up to 90 actual `beacon collect` start times in Unix seconds, oldest first.
+  Collect persists the latest observation per UTC minute in `components/.desk.ticks`
+  under its bookkeeping lock. Missed minutes stay missing. Neither polls nor estimates
+  add ticks.
+- `next`: the next `beacon-collect.timer` due time in Unix seconds as observed at collect,
+  or the last tick plus 60 when unavailable. It can be overdue. Before the first observed
+  collect (or with unreadable history), `ticks` is empty and `next` is 0.
 
 **`GET /v3/log?after=<seq>&limit=<n>`**: entries with `seq > after`, oldest first, at most
 `limit` (default and maximum 500):

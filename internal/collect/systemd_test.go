@@ -121,3 +121,38 @@ func TestFailedStartPreIsLogged(t *testing.T) {
 		t.Fatalf("error %q: want the journal, its password masked", r.Error)
 	}
 }
+
+func TestDeskCollectTimes(t *testing.T) {
+	cfg := config(t)
+	fakeSystemd(t, nil, "")
+	listTimers = func() ([]systemd.Timer, error) {
+		return []systemd.Timer{
+			{Unit: "other.timer", Next: time.Unix(130, 0)},
+			{Unit: "beacon-collect.timer", Next: time.Unix(180, 0)},
+		}, nil
+	}
+	collectAt := func(sec int64) {
+		t.Helper()
+		cfg.Now = func() time.Time { return time.Unix(sec, 0) }
+		if r, err := Run(context.Background(), cfg); err != nil || r.Failed != 0 {
+			t.Fatalf("collect: %+v %v", r, err)
+		}
+	}
+	collectAt(60)
+	if _, err := os.Lstat(filepath.Join(cfg.Components, ".desk.ticks")); !os.IsNotExist(err) {
+		t.Fatal("recorded before opt-in")
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Components, "desk.snapshot"), []byte(`{"at":120}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	collectAt(121)
+	collectAt(126) // manual retry within the same UTC minute
+	if desk := spec.LoadDesk(cfg.Components); string(desk["ticks"]) != "[126]" || string(desk["next"]) != "180" {
+		t.Fatalf("observed timer: %s", desk)
+	}
+	listTimers = func() ([]systemd.Timer, error) { return nil, nil }
+	collectAt(303) // two missed minutes, no timer to consult
+	if desk := spec.LoadDesk(cfg.Components); string(desk["ticks"]) != "[126,303]" || string(desk["next"]) != "363" {
+		t.Fatalf("timer estimate: %s", desk)
+	}
+}

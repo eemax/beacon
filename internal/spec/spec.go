@@ -683,14 +683,15 @@ type Bounds struct {
 
 // Envelope is what GET /v3/state answers.
 type Envelope struct {
-	Schema      int          `json:"schema"`
-	Source      string       `json:"source"`
-	Beacon      string       `json:"beacon"`
-	GeneratedAt time.Time    `json:"generated_at"`
-	Box         *Box         `json:"box"`
-	Log         *Bounds      `json:"log"`
-	Components  []*Component `json:"components"`
-	Invalid     []Invalid    `json:"invalid"`
+	Schema      int                        `json:"schema"`
+	Source      string                     `json:"source"`
+	Beacon      string                     `json:"beacon"`
+	GeneratedAt time.Time                  `json:"generated_at"`
+	Box         *Box                       `json:"box"`
+	Log         *Bounds                    `json:"log"`
+	Components  []*Component               `json:"components"`
+	Invalid     []Invalid                  `json:"invalid"`
+	Desk        map[string]json.RawMessage `json:"desk,omitempty"`
 }
 
 // MaxEnvelopeBytes bounds what ParseEnvelope reads (a box's whole state).
@@ -870,6 +871,10 @@ func LoadComponent(dir, id string) (c *Component, ok bool, err error) {
 
 // readRegular reads path if it's a regular file (not a symlink) of at most MaxBytes.
 func readRegular(path string) ([]byte, error) {
+	return readRegularLimit(path, MaxBytes)
+}
+
+func readRegularLimit(path string, limit int64) ([]byte, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
@@ -877,16 +882,28 @@ func readRegular(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s: not a regular file", filepath.Base(path))
 	}
-	if info.Size() > MaxBytes {
-		return nil, fmt.Errorf("%d bytes, at most %d", info.Size(), MaxBytes)
+	if info.Size() > limit {
+		return nil, fmt.Errorf("%d bytes, at most %d", info.Size(), limit)
 	}
 	// O_NOFOLLOW: a symlink swapped in after the Lstat still isn't followed.
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, MaxBytes+1))
+	// The file could have grown or been replaced (even with a FIFO) before open.
+	info, err = f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: not a regular file", filepath.Base(path))
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("file exceeds %d bytes", limit)
+	}
+	return data, err
 }
 
 // SetSeq is how the log numbers an entry (logbook.Entry).

@@ -280,7 +280,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	}
 
 	var timers []systemd.Timer
-	needTimers := false
+	needTimers := spec.DeskEnabled(cfg.Components)
 	for _, d := range defs {
 		needTimers = needTimers || (d.Systemd != nil && len(d.Systemd.Timers) > 0)
 	}
@@ -405,6 +405,19 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 			}
 		}
 		s.Implicit = slices.Sorted(maps.Keys(implicit))
+		// The first snapshot may have arrived from an adapter in this collect.
+		if spec.DeskEnabled(cfg.Components) {
+			var next int64
+			for _, timer := range timers {
+				if timer.Unit == "beacon-collect.timer" {
+					next = timer.Next.Unix()
+					break
+				}
+			}
+			if err := spec.RecordDeskTick(cfg.Components, now.Unix(), next); err != nil {
+				res.fail("desk tick: %v", err)
+			}
+		}
 		if now.Sub(s.PrunedAt) >= time.Hour {
 			if n, err := log.Prune(now.AddDate(0, 0, -90), 20000); err != nil {
 				res.fail("prune: %v", err)
